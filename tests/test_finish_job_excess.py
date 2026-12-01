@@ -18,6 +18,7 @@ class FinishJobExcessWorkflowTests(unittest.TestCase):
         ui = production_client.ClientUI.__new__(production_client.ClientUI)
         ui.state = production_client.ClientState()
         ui.client_config = {"client_id": "RPI-CLIENT-008"}
+        ui._pending_finish_excess_linked_payloads = []
         return ui
 
     def test_combined_totals_include_only_approved_shifts_after_last_finish_job(self):
@@ -185,6 +186,58 @@ class FinishJobExcessWorkflowTests(unittest.TestCase):
         self.assertEqual(printable["series_total"], 1)
         self.assertEqual(printable["template_scanned_index"], 11)
         self.assertIn("Q00000003.00I00000000001T00000000001", printable["payload"])
+
+    def test_linked_packing_butal_is_shown_printed_and_saved_under_its_owner(self):
+        ui = self._client()
+        ui.state.job_code = "122661"
+        ui.state.production_session_id = "PS-LINKED-RETURN"
+        ui._job_part_rows = Mock(return_value=[])
+        ui._current_part_availability_statuses = Mock(return_value=[])
+        ui._next_printable_pack_payload = Mock(side_effect=AssertionError("Return must use the owning job"))
+        ui._submit_pack_qr_print = Mock(return_value=True)
+        ui._show_final_job_review_overlay = Mock()
+        ui._position_finish_inventory_overlay = Mock()
+        ui._set_background_blur = Mock()
+        ui._render_finish_job_excess_review = Mock()
+        ui.finishInventoryInstruction = Mock()
+        ui.finishInventorySummaryLabels = {key: Mock() for key in ("job", "mold", "product_sku", "color")}
+        ui.finishInventoryTotalLabels = {key: Mock() for key in ("packs", "good", "reject", "butal")}
+        ui.finishOverlay = Mock()
+        ui.finishInventoryOverlay = Mock()
+        ui._should_keep_background_blur = Mock(return_value=False)
+        ui.status = Mock()
+        main = {"machine_code": "M00005", "job_code": "122661", "butal_total": 0}
+        packing = {
+            "machine_code": "M00005",
+            "job_code": "122657",
+            "job_name": "P3-26-1617-1",
+            "butal_total": 44,
+            "job_payload": {"data": {"job": {
+                "id": "122657", "product_id": "13401",
+                "sku": "PITCHER-PACK", "product_name": "Finished Pitcher",
+            }}},
+        }
+        prior = dict(packing, butal_total=2, review_status="APPROVED")
+        with (
+            patch.object(production_client, "_load_finish_shift_json", return_value=[prior]),
+            patch.object(production_client, "_load_finished_jobs_json", return_value=[]),
+        ):
+            ui._start_finish_job_excess_review(main, [packing])
+
+        [row] = ui._pending_finish_excess_rows
+        self.assertEqual((row["return_type"], row["job_name"], row["expected_qty"]), ("BUTAL PACK", "P3-26-1617-1", 46))
+        self.assertEqual(row["product_id"], "13401")
+        self.assertTrue(ui._print_finish_job_excess_and_continue())
+        printable = ui._submit_pack_qr_print.call_args.args[0]
+        self.assertIn("O0000000002400000122657", printable["payload"])
+        self.assertIn("P00000013401Q00000046.00I00000000001T00000000001", printable["payload"])
+        self.assertTrue(printable["payload"].endswith("-000000122657"))
+        main_saved, [linked_saved] = ui._show_final_job_review_overlay.call_args.args
+        self.assertNotIn("finish_job_butal_print", main_saved)
+        self.assertEqual(linked_saved["finish_job_butal_print"], main_saved["return_inventory_logs"][0])
+        self.assertEqual(linked_saved["return_inventory_logs"][0]["printed_quantity"], 46)
+        different_job = ui._build_finish_butal_pack_print(3, owner=dict(row, job_code="122661"))
+        self.assertNotEqual(printable["idempotency_key"], different_job["idempotency_key"])
 
     def test_blank_actual_prints_and_saves_expected_balance(self):
         ui = self._client()

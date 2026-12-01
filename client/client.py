@@ -10145,20 +10145,32 @@ QWidget#ClientUIRoot {{
         parts = [dict(row) for row in self._job_part_rows() if isinstance(row, dict)]
         statuses = self._current_part_availability_statuses()
         rows: List[Dict[str, Any]] = []
-        combined = payload.get("job_combined_totals") if isinstance(payload.get("job_combined_totals"), dict) else {}
-        butal_qty = max(0.0, self._parse_number(combined.get("butal_total", payload.get("butal_total"))))
-        if butal_qty > 0:
+        linked_jobs = self._pending_finish_excess_linked_payloads
+        return_lot = datetime.now().strftime("%Y%m%d%H%M%S")
+        for owner in [payload, *linked_jobs]:
+            combined = owner.get("job_combined_totals")
+            totals = combined if isinstance(combined, dict) else owner
+            butal_qty = self._finish_inventory_quantity(totals.get("butal_total", owner.get("butal_total")))
+            if butal_qty <= 0:
+                continue
+            job_payload = owner.get("job_payload") if isinstance(owner.get("job_payload"), dict) else {}
+            job = self._extract_job_payload_context(job_payload)["job"]
+            product = self._job_product_identity_from_payload(job_payload)
+            job_code = str(owner.get("job_code") or job.get("id") or "").strip()
             rows.append({
-                "identity": "BUTAL_PACK",
+                "identity": f"BUTAL_PACK:{job_code}" if job_code else "BUTAL_PACK",
                 "return_type": "BUTAL PACK",
-                "product_id": str(payload.get("product_id") or "").strip(),
-                "sku": str(payload.get("product_sku") or payload.get("product_name") or "PACK QR").strip(),
-                "name": str(payload.get("product_name") or payload.get("job_name") or "Butal Pack").strip(),
+                "job_code": job_code,
+                "job_name": str(owner.get("job_name") or job.get("ref_no") or "").strip(),
+                "product_id": str(product["product_id"] or owner.get("product_id") or "").strip(),
+                "sku": str(owner.get("product_sku") or product["product_sku"] or owner.get("product_name") or "PACK QR").strip(),
+                "name": str(owner.get("product_name") or product["product_name"] or owner.get("job_name") or "Butal Pack").strip(),
+                "lot_number": return_lot,
                 "unit": "pcs",
-                "expected_qty": self._finish_inventory_quantity(butal_qty),
+                "expected_qty": butal_qty,
                 "actual_qty": None,
                 "difference_qty": None,
-                "print_qty": self._finish_inventory_quantity(butal_qty),
+                "print_qty": butal_qty,
                 "status": "USES EXPECTED",
                 "input": "",
             })
@@ -10248,10 +10260,13 @@ QWidget#ClientUIRoot {{
                 else "OPTIONAL — blank"
             )
             print_qty = self._parse_number(row.get("print_qty", expected))
+            item_label = str(row.get("sku") or row.get("name") or "-")
+            if row.get("return_type") == "BUTAL PACK" and row.get("job_name"):
+                item_label += f" | {row['job_name']}"
             values = [
                 f"> {index + 1}" if index == selected else str(index + 1),
                 str(row.get("return_type") or "PRODUCT PART"),
-                str(row.get("sku") or row.get("name") or "-"),
+                item_label,
                 f"{self._format_finish_inventory_quantity(expected)} {unit}".strip(),
                 actual_text,
                 f"{self._format_finish_inventory_quantity(print_qty)} {unit}".strip(),
@@ -10263,6 +10278,7 @@ QWidget#ClientUIRoot {{
                 item.setTextAlignment(int(Qt.AlignmentFlag.AlignCenter))
                 if column == 2:
                     item.setTextAlignment(int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter))
+                    item.setToolTip(item_label)
                 if index == selected:
                     item.setBackground(QColor("#12365a"))
                 elif str(row.get("return_type")) == "BUTAL PACK":
@@ -10299,6 +10315,8 @@ QWidget#ClientUIRoot {{
         self._pending_finish_excess_linked_payloads = [
             dict(row) for row in (linked_payloads or []) if isinstance(row, dict)
         ]
+        for linked in self._pending_finish_excess_linked_payloads:
+            linked["job_combined_totals"] = self._finish_job_combined_totals(linked)
         self._pending_finish_excess_hidden_payloads = [
             dict(row) for row in (hidden_payloads or []) if isinstance(row, dict)
         ]
@@ -22555,10 +22573,40 @@ QWidget#ClientUIRoot {{
             "idempotency_key": f"FINISH-EXCESS-{self._current_client_id()}-{session_id}-{identity}",
         }
 
-    def _build_finish_butal_pack_print(self, quantity: Any) -> Optional[Dict[str, Any]]:
+    def _build_finish_butal_pack_print(
+        self, quantity: Any, owner: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
         qty = self._finish_inventory_quantity(max(0.0, self._parse_number(quantity)))
         if qty <= 0:
             return None
+        if owner is not None:
+            job_code = str(owner.get("job_code") or "").strip()
+            product_id = str(owner.get("product_id") or "").strip()
+            lot = str(owner.get("lot_number") or "")
+            if (
+                not re.fullmatch(r"[0-9]{1,11}", job_code) or int(job_code) == 0
+                or not re.fullmatch(r"[0-9]{1,11}", product_id) or int(product_id) == 0
+                or not re.fullmatch(r"[0-9]{14}", lot)
+            ):
+                return None
+            return {
+                "payload": self._format_pack_qr_payload(
+                    job_code, product_id, self._qr_quantity_field(qty), 1, 1, lot,
+                ),
+                "next_index": 1,
+                "series_total": 1,
+                "po_number": job_code,
+                "product_id": product_id,
+                "product_name": owner.get("name"),
+                "product_sku": owner.get("sku"),
+                "quantity": qty,
+                "lot_number": lot,
+                "print_kind": "BUTAL_PACK",
+                "idempotency_key": (
+                    f"FINISH-BUTAL-{self._current_client_id()}-"
+                    f"{self.state.production_session_id or self.state.job_code}-{job_code}-1"
+                ),
+            }
         printable = self._next_printable_pack_payload()
         if not isinstance(printable, dict):
             return None
@@ -22611,9 +22659,14 @@ QWidget#ClientUIRoot {{
                 )
                 return False
         rows = [dict(row) for row in (self._pending_finish_excess_rows or [])]
-        self.finishInventoryInstruction.setText("Queuing return inventory QR labels...")
-        verified_logs: List[Dict[str, Any]] = []
-        product_part_logs: List[Dict[str, Any]] = []
+        linked = [dict(row) for row in self._pending_finish_excess_linked_payloads]
+        owners_by_code = {
+            self._normalize_job_code(
+                row.get("job_code")
+                or self._extract_job_payload_context(row.get("job_payload") or {})["job"].get("id")
+            ): row for row in [*linked, payload]
+        }
+        print_plan = []
         for row in rows:
             expected_qty = self._finish_inventory_quantity(row.get("expected_qty"))
             actual_qty = (
@@ -22636,16 +22689,27 @@ QWidget#ClientUIRoot {{
             )
             row["status"] = "ACTUAL SAVED" if actual_qty is not None else "USES EXPECTED"
             is_butal = str(row.get("return_type") or "").strip().upper() == "BUTAL PACK"
-            printable = (
-                self._build_finish_butal_pack_print(print_qty)
-                if is_butal else self._build_product_part_excess_print(row)
-            )
+            owner = owners_by_code.get(self._normalize_job_code(row.get("job_code"))) if is_butal else None
+            if is_butal and owner is None:
+                self._show_invalid_overlay("Cannot finish BUTAL return: the owning job could not be identified.")
+                return False
+            printable = None
             if print_qty > 0:
+                printable = (
+                    self._build_finish_butal_pack_print(print_qty, owner=row)
+                    if is_butal else self._build_product_part_excess_print(row)
+                )
                 if not isinstance(printable, dict):
                     self._show_invalid_overlay(
                         f"Cannot print {row.get('sku') or row.get('name')}: missing a valid QR template or Product ID."
                     )
                     return False
+            print_plan.append((row, owner, printable))
+        self.finishInventoryInstruction.setText("Queuing return inventory QR labels...")
+        verified_logs: List[Dict[str, Any]] = []
+        product_part_logs: List[Dict[str, Any]] = []
+        for row, owner, printable in print_plan:
+            if printable is not None:
                 if not self._submit_pack_qr_print(printable):
                     return False
                 row["print_status"] = "QUEUED"
@@ -22656,25 +22720,26 @@ QWidget#ClientUIRoot {{
             clean = {key: value for key, value in row.items() if key != "part"}
             clean.update({
                 "source": "FINISH_JOB_RETURN_INVENTORY",
-                "expected_balance_qty": expected_qty,
-                "excess_available_qty": expected_qty,
-                "actual_count_qty": actual_qty,
-                "actual_excess_qty": actual_qty,
-                "printed_quantity": print_qty,
-                "quantity_source": "ACTUAL_COUNT" if actual_qty is not None else "EXPECTED_BALANCE",
+                "expected_balance_qty": row["expected_qty"],
+                "excess_available_qty": row["expected_qty"],
+                "actual_count_qty": row["actual_qty"],
+                "actual_excess_qty": row["actual_qty"],
+                "printed_quantity": row["print_qty"],
+                "quantity_source": "ACTUAL_COUNT" if row["actual_qty"] is not None else "EXPECTED_BALANCE",
                 "difference_qty": row.get("difference_qty"),
                 "recorded_at_utc": datetime.now(timezone.utc).isoformat(),
             })
             verified_logs.append(clean)
-            if is_butal:
-                payload["finish_job_butal_print"] = clean
+            if owner is not None:
+                owner["finish_job_butal_print"] = clean
+                if owner is not payload:
+                    owner["return_inventory_logs"] = [clean]
             else:
                 product_part_logs.append(clean)
         payload["return_inventory_logs"] = verified_logs
         payload["product_part_excess_logs"] = product_part_logs
         payload["excess_verification_completed_at_utc"] = datetime.now(timezone.utc).isoformat()
         payload["reprint_qr_logs"] = list(self.state.reprint_qr_logs or [])
-        linked = [dict(row) for row in self._pending_finish_excess_linked_payloads]
         hidden = [dict(row) for row in self._pending_finish_excess_hidden_payloads]
         self._clear_finish_job_excess_review()
         self._pending_final_review_hidden_payloads = hidden
@@ -22944,6 +23009,21 @@ QWidget#ClientUIRoot {{
         total_qty = self._generated_pack_total_qty_from_job_payload()
         self.floatingPackQrMeta.setText(f"INDEX {reserved_index}  |  TOTAL {total_qty}")
 
+    def _format_pack_qr_payload(
+        self, job_code: str, product_id: str, quantity_field: str, index: int, total: int, lot: str,
+    ) -> str:
+        return (
+            "O00000000024"
+            f"{self._zpad_digits(job_code, 11)}"
+            "00000000000"
+            "V2"
+            f"P{self._zpad_digits(product_id, 11)}"
+            f"Q{quantity_field}"
+            f"I{self._zpad_digits(index, 11)}"
+            f"T{self._zpad_digits(total, 11)}"
+            f"L{lot}-{self._zpad_digits(job_code, 12)}"
+        )
+
     def _build_generated_pack_qr_payload(
         self,
         lot_stamp: Optional[str] = None,
@@ -22959,16 +23039,8 @@ QWidget#ClientUIRoot {{
         lot = lot_stamp or datetime.now().strftime("%Y%m%d%H%M%S")
         total_qty = self._generated_pack_total_qty_from_job_payload()
         idx = max(1, int(index_value or self._next_generated_pack_index()))
-        payload = (
-            "O00000000024"
-            f"{self._zpad_digits(job_code, 11)}"
-            "00000000000"
-            "V2"
-            f"P{self._generated_pack_product_id()}"
-            f"Q{self._zpad_digits(qty, 11)}"
-            f"I{self._zpad_digits(idx, 11)}"
-            f"T{self._zpad_digits(total_qty, 11)}"
-            f"L{lot}-{self._zpad_digits(job_code, 12)}"
+        payload = self._format_pack_qr_payload(
+            job_code, self._generated_pack_product_id(), self._zpad_digits(qty, 11), idx, total_qty, lot,
         )
         token = re.sub(r"[^A-Fa-f0-9]+", "", str(virtual_scan_id or "")).upper()
         return f"{payload}-V{token}" if token else payload
