@@ -2,6 +2,7 @@ import os
 import inspect
 import sys
 import unittest
+from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -12,6 +13,7 @@ if CLIENT_DIR not in sys.path:
     sys.path.insert(0, CLIENT_DIR)
 
 import client as production_client
+from material_usage import reconciled_pack_history
 
 
 class ClientOperatorWorkflowTests(unittest.TestCase):
@@ -20,6 +22,215 @@ class ClientOperatorWorkflowTests(unittest.TestCase):
         ui = production_client.ClientUI.__new__(production_client.ClientUI)
         ui.state = production_client.ClientState()
         return ui
+
+    def test_supervisor_notice_uses_the_server_deadline_for_the_current_session(self):
+        ui = self._client()
+        ui.state.machine_code = "M00012"
+        ui.state.production_session_id = "SESSION-2"
+        ui.state.job_code = "123"
+        ui.state.operator_id = "OP1"
+        ui._server_supervisor_review_due = None
+        ui.headerSupervisorNotice = Mock()
+        ui.headerSupervisorNotice.text.return_value = ""
+        overdue = "2026-12-04T04:00:00+00:00"
+        future = "2026-12-04T05:00:00+00:00"
+        with patch.object(production_client, "datetime", wraps=production_client.datetime) as clock:
+            clock.now.return_value = production_client.datetime.fromisoformat("2026-12-04T04:30:00+00:00")
+            ui._apply_server_supervisor_review_due("M00012", "SESSION-1", "123", overdue)
+            ui.headerSupervisorNotice.setText.assert_not_called()
+            ui._apply_server_supervisor_review_due("M00012", "SESSION-2", "123", overdue)
+            message = "Supervisor review due. Notify your supervisor."
+            ui.headerSupervisorNotice.setText.assert_called_once_with(message)
+            ui.headerSupervisorNotice.setVisible.assert_called_once_with(True)
+            ui.headerSupervisorNotice.text.return_value = message
+            ui._apply_server_supervisor_review_due("M00012", "SESSION-2", "123", future)
+            ui.headerSupervisorNotice.setText.assert_called_with("")
+            ui.headerSupervisorNotice.setVisible.assert_called_with(False)
+
+    def test_pack_and_stock_guard_split_the_imm319_weight_by_recipe(self):
+        ui = self._client()
+        ui.state.job_code = "123485"
+        ui.state.job_payload = {"data": {"parts": [
+            {"sku": "Z-RM-PP", "part_product_id": 13123, "part_qty_per_unit": "0.4067"},
+            {"sku": "Z-RM-ADD-STR-QQWIN", "part_product_id": 1655, "part_qty_per_unit": "0.0203"},
+            {"sku": "BODY", "part_product_id": 8206, "part_qty_per_unit": 1},
+        ]}}
+        ui.state.external_average_weight_grams = 424.1667
+        ui.state.external_average_weight_needs_refresh = True
+        ui.client_config = {"product_part_restriction_enabled": True}
+        ui._show_product_parts_missing_error = Mock()
+        ui._hide_product_parts_missing_error = Mock()
+        ui.state.raw_material_logs = [
+            {"material_product_id": 13123, "qty": 5},
+            {"material_product_id": 1655, "qty": 0.25},
+            {"material_product_id": 8206, "qty": 12},
+        ]
+        pp, qqwin, body = ui._pack_raw_consumption_entries(12, {"123485": 12})
+        self.assertAlmostEqual(pp["used_qty"], 4.848016774, places=8)
+        self.assertAlmostEqual(qqwin["used_qty"], 0.241983626, places=8)
+        self.assertAlmostEqual(pp["used_qty"] + qqwin["used_qty"], 5.0900004)
+        self.assertEqual(body["used_qty"], 12)
+        self.assertIsNone(ui._pack_blocked_by_missing_part_availability(12, {"123485": 12}))
+        ui.state.raw_material_logs[1]["qty"] = 0.24
+        self.assertEqual(ui._pack_blocked_by_missing_part_availability(12, {"123485": 12}), qqwin["sku"])
+
+    def test_weight_refresh_uses_the_pack_recipe_and_preserves_existing_records(self):
+        ui = self._client()
+        ui.state.job_code = "123485"
+        ui.state.job_payload = {"data": {"parts": [
+            {"sku": "Z-RM-1", "part_product_id": 1, "part_qty_per_unit": 0.6},
+            {"sku": "Z-RM-2", "part_product_id": 2, "part_qty_per_unit": 0.3},
+            {"sku": "Z-RM-3", "part_product_id": 3, "part_qty_per_unit": 0.1},
+        ]}}
+        legacy_pack = {"raw_part_consumption": [
+            {"unit": "kg", "used_qty": 5, "weight_refresh_pending": True},
+        ]}
+        legacy_material = {"unit": "kg", "qty": 25, "weight_refresh_pending": True}
+        legacy_pack_before = deepcopy(legacy_pack)
+        legacy_material_before = deepcopy(legacy_material)
+        pending_pack = {}
+        ui._stamp_pack_raw_consumption(pending_pack, 10)
+        ui.state.product_pack_history_logs = [legacy_pack, pending_pack]
+        ui.state.raw_material_logs = [legacy_material, {"unit": "kg", "qty": 25, "recipe_weight_share": 0.3}]
+        ui.state.job_payload["data"]["parts"][1]["part_qty_per_unit"] = 0.8
+
+        self.assertEqual(ui._apply_weight_to_standard_pack_consumption(500), 1)
+        self.assertEqual(ui._apply_weight_to_standard_raw_material_logs(500), 1)
+        for entry, expected in zip(pending_pack["raw_part_consumption"], (3, 1.5, 0.5)):
+            self.assertAlmostEqual(entry["used_qty"], expected)
+            self.assertFalse(entry["temporary_weight"])
+        self.assertAlmostEqual(ui.state.raw_material_logs[1]["part_qty_per_unit_kg"], 0.15)
+        self.assertEqual(legacy_pack, legacy_pack_before)
+        self.assertEqual(legacy_material, legacy_material_before)
+
+    def test_recipe_shares_use_each_work_order_and_require_complete_ratios(self):
+        ui = self._client()
+        ui.state.external_average_weight_grams = 500
+        parts = ui._annotate_recipe_weight_shares([
+            {"sku": "Z-RM-1", "required_from_job_code": "1", "part_qty_per_unit": 0.6},
+            {"sku": "Z-RM-2", "required_from_job_code": "1", "approve_part_qty": 40, "_job_approved_output_qty": 100},
+            {"sku": "Z-RM-3", "required_from_job_code": "2"},
+            {"sku": "Z-RM-4", "required_from_job_code": "3", "part_qty_per_unit": 0.2},
+            {"sku": "Z-RM-5", "required_from_job_code": "3"},
+        ])
+        rates = [ui._resolve_part_qty_per_unit(part) for part in parts]
+        for rate, expected in zip(rates, (0.3, 0.2, 0.5, 0.2, 0)):
+            self.assertAlmostEqual(rate["value"], expected)
+        self.assertEqual([rate["source"] for rate in rates], ["app", "app", "app", "job_api_default_weight", "missing"])
+
+    def test_legacy_pack_reconciliation_uses_its_own_weight_and_saved_recipe(self):
+        snapshot = {
+            "job_code": "123485",
+            "good_total": 12,
+            "reject_total": 5,
+            "external_average_weight_grams": 500,
+            "job_payload": {"data": {"parts": [
+                {"sku": "Z-RM-PP", "part_product_id": 13123, "part_qty_per_unit": 0.4067},
+                {"sku": "Z-RM-ADD", "part_product_id": 1655, "part_qty_per_unit": 0.0203},
+            ]}},
+            "product_pack_history_logs": [{
+                "pack_key": "old-pack",
+                "raw_part_consumption": [
+                    {
+                        "sku": sku, "part_product_id": material_id, "unit": "kg",
+                        "part_qty_per_unit_source": "app", "part_qty_per_unit_kg": 0.4241667,
+                        "part_qty_per_unit_grams": 424.1667, "produced_units": 12,
+                        "used_qty_kg": 5.0900004, "required_from_job_code": "123485",
+                    }
+                    for sku, material_id in (("Z-RM-PP", 13123), ("Z-RM-ADD", 1655))
+                ],
+            }],
+        }
+        original = deepcopy(snapshot)
+        [pack] = reconciled_pack_history(snapshot)
+        pp, additive = pack["raw_part_consumption"]
+        self.assertAlmostEqual(pp["used_qty_kg"], 4.848016774, places=8)
+        self.assertAlmostEqual(additive["used_qty_kg"], 0.241983626, places=8)
+        self.assertEqual(additive["legacy_used_qty_kg"], 5.0900004)
+        self.assertEqual(pack["pack_key"], "old-pack")
+        self.assertEqual(snapshot, original)
+        self.assertEqual(reconciled_pack_history(dict(snapshot, product_pack_history_logs=[pack])), [pack])
+
+        for change in ("missing_recipe", "different_owner", "voided", "mismatched_amount", "already_split"):
+            with self.subTest(change=change):
+                unverified = deepcopy(snapshot)
+                old_pack = unverified["product_pack_history_logs"][0]
+                old_pp = old_pack["raw_part_consumption"][0]
+                if change == "missing_recipe":
+                    unverified["job_payload"]["data"]["parts"].pop()
+                elif change == "different_owner":
+                    old_pp["required_from_job_code"] = "123486"
+                elif change == "voided":
+                    old_pack["voided"] = True
+                elif change == "mismatched_amount":
+                    old_pp["used_qty_kg"] = 2
+                else:
+                    old_pp["recipe_weight_share"] = 0.95
+                self.assertEqual(reconciled_pack_history(unverified), [old_pack])
+
+    def test_pack_guard_counts_only_the_cover_with_the_same_display_name(self):
+        ui = self._client()
+        ui.client_config = {"product_part_restriction_enabled": True}
+        owner = "123095"
+        body = {"part_product_id": 13399, "sku": "W-2506-2-BODY", "name": "4 L Pitcher", "required_from_job_code": owner}
+        cover = dict(body, part_product_id=13400, sku="W-2506-2-COVER")
+        ui._job_part_rows = Mock(return_value=[body, cover])
+        ui._job_identity_auto_part_keys = Mock(return_value={"13399", "W25062BODY"})
+        ui._shared_product_part_storage_enabled = Mock(return_value=True)
+        ui._resolve_part_qty_per_unit = Mock(return_value={"value": 1, "source": "job_api"})
+        ui._show_product_parts_missing_error = Mock()
+        ui._hide_product_parts_missing_error = Mock()
+        ui.state.good_total = 36
+        ui.state.product_pack_history_logs = [{
+            "raw_part_consumption": [
+                dict(part, used_qty=36, produced_units=36, job_output_locked=True)
+                for part in (body, cover)
+            ],
+        }]
+
+        for remaining in (0, 35, 36, 50):
+            with self.subTest(remaining=remaining):
+                ui.state.raw_material_logs = [
+                    {"material_product_id": 13399, "material_name": "4 L Pitcher", "qty": 1000},
+                    {"material_product_id": 13400, "material_name": "4 L Pitcher", "qty": 36 + remaining},
+                ]
+                [status] = ui._current_part_availability_statuses()
+                self.assertEqual(status["used_qty"], 36)
+                self.assertEqual(status["available_qty"], remaining)
+                blocked = ui._pack_blocked_by_missing_part_availability(36, job_output_qty={owner: 36})
+                self.assertEqual(blocked, cover["sku"] if remaining < 36 else None)
+
+        self.assertIsNone(ui._find_job_part_for_scan_item({"material_name": "4 L Pitcher"}))
+        self.assertIs(ui._find_job_part_for_scan_item({"material_sku": cover["sku"]}), cover)
+        self.assertIsNone(ui._find_job_part_for_scan_item({
+            "material_product_id": 99999, "material_sku": cover["sku"],
+        }))
+        ui._job_part_rows.return_value = [cover]
+        self.assertIs(ui._find_job_part_for_scan_item({"material_name": "4 L Pitcher"}), cover)
+
+    def test_linked_jobs_can_share_stock_when_the_product_id_matches(self):
+        ui = self._client()
+        part = {"part_product_id": 13400, "sku": "COVER", "name": "4 L Pitcher", "required_from_job_code": "1"}
+        linked_part = dict(part, sku="COVER-ALIAS", required_from_job_code="2")
+        ui._job_part_rows = Mock(return_value=[part, linked_part])
+        ui._job_identity_auto_part_keys = Mock(return_value=set())
+        ui._shared_product_part_storage_enabled = Mock(return_value=True)
+        ui._resolve_part_qty_per_unit = Mock(return_value={"value": 1, "source": "job_api"})
+        ui.state.raw_material_logs = [{"material_product_id": 13400, "qty": 100, "shared_part_storage": True}]
+        ui.state.product_pack_history_logs = [{
+            "raw_part_consumption": [
+                dict(row, used_qty=36, produced_units=36, job_output_locked=True)
+                for row in (part, linked_part)
+            ],
+        }]
+        [balance] = ui._current_part_availability_statuses()
+        self.assertEqual((balance["scanned_qty"], balance["used_qty"], balance["available_qty"]), (100, 72, 28))
+        ui.client_config = {"product_part_restriction_enabled": True}
+        ui._show_product_parts_missing_error = Mock()
+        ui._hide_product_parts_missing_error = Mock()
+        self.assertEqual(ui._pack_blocked_by_missing_part_availability(36, {"1": 36, "2": 36}), "COVER")
+        ui.state.raw_material_logs[0]["qty"] = 144
+        self.assertIsNone(ui._pack_blocked_by_missing_part_availability(36, {"1": 36, "2": 36}))
 
     def test_active_reliever_is_displayed_without_main_operator(self):
         ui = self._client()
@@ -86,6 +297,21 @@ class ClientOperatorWorkflowTests(unittest.TestCase):
         self.assertTrue(ui.state.waiting_color_change_job_scan)
         self.assertEqual(ui.state.pending_color_change_reason, "MOLD_CHANGE")
         ui._show_info_overlay.assert_called_once()
+
+    def test_change_mold_requires_different_product_ids(self):
+        ui = self._client()
+        current = {"product_id": "580", "product_sku": "COVER-BLUE", "product_name": "Blue cover", "mold": "COVER"}
+        for product_id, mold, expected in (
+            ("8639", "COVER", True),
+            ("580", "OTHER-MOLD", False),
+            ("", "OTHER-MOLD", False),
+        ):
+            with self.subTest(product_id=product_id, mold=mold):
+                scanned = dict(current, product_id=product_id, mold=mold)
+                result = ui._classify_job_change_reason(current, scanned, "MOLD_CHANGE")
+                self.assertEqual(result["valid"], expected)
+                if expected:
+                    self.assertEqual(result["reason"], "MOLD_CHANGE")
 
     def test_signed_carryover_fences_job_started_before_cutover(self):
         ui = self._client()

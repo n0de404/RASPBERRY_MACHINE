@@ -56,6 +56,7 @@ from mappings import (
     qr_mapping_config_from_text,
 )
 from runtime_store import ClientRuntimeStore
+from material_usage import reconciled_pack_history
 from ui_theme import APP_STYLESHEET
 
 try:
@@ -135,6 +136,8 @@ FINISH_SHIFT_FILE = os.path.join(DATABASE_DIR, "finish_shift.json")
 SHIFT_CARRYOVER_FILE = os.path.join(DATABASE_DIR, "shift_carryover.json")
 NEGATIVE_CARRYOVER_POLICY_FILE = os.path.join(DATABASE_DIR, "negative_carryover_policy.json")
 SIGNED_CARRYOVER_BALANCE_MODE = "SIGNED_V1"
+FINISH_INVENTORY_ROW_HEIGHT = 54
+FINISH_INVENTORY_TABLE_CHROME = 46
 SQL_CONFIG_FILE = os.path.join(DATABASE_DIR, "sql_config.json")
 CLIENT_SETTINGS_FILE = os.path.join(DATABASE_DIR, "client_settings.json")
 QR_MAPPING_CACHE_FILE = os.path.join(DATABASE_DIR, "qr_mapping_cache.json")
@@ -3579,6 +3582,7 @@ class ClientUI(QWidget):
     scanner_status = pyqtSignal(str)
     average_weight_received = pyqtSignal(float, str, str, str, str)
     server_average_weight_received = pyqtSignal(str, float, str, str, str, str, str)
+    server_supervisor_review_due_received = pyqtSignal(str, str, str, str)
     server_session_received = pyqtSignal(dict)
     server_closed_session_received = pyqtSignal(str, str)
     virtual_pack_reservation_received = pyqtSignal(dict)
@@ -3658,6 +3662,7 @@ class ClientUI(QWidget):
         self._server_weight_poll_lock = threading.Lock()
         self._server_weight_poll_inflight = False
         self._last_server_weight_marker = ""
+        self._server_supervisor_review_due: Optional[tuple[tuple[str, str, str], datetime]] = None
         self._last_active_session_snapshot_serialized = ""
         self._active_session_snapshot_deferred_pending = False
         self._ui_refresh_pending = False
@@ -3800,7 +3805,7 @@ QWidget#ClientUIRoot {{
         self.headerJobDuration.hide()
         self.headerSupervisorNotice = QLabel("")
         self.headerSupervisorNotice.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._set_header_supervisor_notice_style("warning", flashing=False)
+        self._set_header_supervisor_notice_style("overdue", flashing=False)
         self.headerSupervisorNotice.hide()
         self.headerShiftRotationNotice = QLabel("")
         self.headerShiftRotationNotice.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -3826,6 +3831,7 @@ QWidget#ClientUIRoot {{
         headerNoticeRow = QHBoxLayout()
         headerNoticeRow.setContentsMargins(14, 6, 14, 2)
         headerNoticeRow.setSpacing(8)
+        headerNoticeRow.addWidget(self.headerSupervisorNotice, 0, Qt.AlignmentFlag.AlignCenter)
         headerNoticeRow.addWidget(self.headerShiftRotationNotice, 0, Qt.AlignmentFlag.AlignCenter)
 
         headerRow = QHBoxLayout()
@@ -6956,6 +6962,7 @@ QWidget#ClientUIRoot {{
         self.scanner_status.connect(self._set_status_text)
         self.average_weight_received.connect(self._apply_external_average_weight)
         self.server_average_weight_received.connect(self._apply_server_average_weight)
+        self.server_supervisor_review_due_received.connect(self._apply_server_supervisor_review_due)
         self.server_session_received.connect(self._apply_acknowledged_server_session)
         self.server_closed_session_received.connect(self._apply_server_closed_session)
         self.virtual_pack_reservation_received.connect(self._apply_virtual_pack_reservation)
@@ -7050,7 +7057,10 @@ QWidget#ClientUIRoot {{
         self._position_floating_pack_qr_panel()
         self._position_reject_review_overlay()
         self._position_finish_overlay()
-        self._position_finish_inventory_overlay()
+        if getattr(self, "finishInventoryOverlay", None) and self.finishInventoryOverlay.isVisible():
+            self._render_finish_job_excess_review()
+        else:
+            self._position_finish_inventory_overlay()
         self._position_bms_loading_overlay()
         self._sync_machine_status_pulse_overlay()
         self._apply_production_timer_fonts()
@@ -8443,12 +8453,12 @@ QWidget#ClientUIRoot {{
         self.finishOverlay.setGeometry(x, y, w, h)
 
     def _build_finish_inventory_overlay(self) -> None:
-        """Build the dedicated, single-screen Finish Job return inventory modal."""
+        """Build the Finish Job return inventory modal."""
         self.finishInventoryOverlay = QFrame(self)
         self.finishInventoryOverlay.setObjectName("FinishInventoryOverlay")
         self.finishInventoryOverlay.setLayout(QVBoxLayout())
-        self.finishInventoryOverlay.layout().setContentsMargins(12, 10, 12, 10)
-        self.finishInventoryOverlay.layout().setSpacing(6)
+        self.finishInventoryOverlay.layout().setContentsMargins(12, 8, 12, 8)
+        self.finishInventoryOverlay.layout().setSpacing(4)
         self.finishInventoryOverlay.setStyleSheet(
             "QFrame#FinishInventoryOverlay { background:#171b24; border:1px solid #4a5468; border-radius:16px; }"
             "QLabel { background:transparent; border:none; color:#eef2f8; font-family:'Segoe UI'; }"
@@ -8456,7 +8466,6 @@ QWidget#ClientUIRoot {{
             "QLabel#FinishInventoryBadge { background:#0d4f93; border:1px solid #3b8ee8; border-radius:10px; padding:3px 10px; font-size:15px; font-weight:700; }"
             "QLabel#FinishInventoryInstruction { background:#1167c7; border:none; border-radius:6px; padding:3px 9px; font-size:16px; font-weight:600; }"
             "QLabel#FinishInventorySection { color:#eef2f8; font-size:19px; font-weight:700; }"
-            "QLabel#FinishInventoryRule { color:#dbeafe; font-size:15px; font-weight:600; }"
             "QLabel#FinishInventoryFooter { background:transparent; border:none; padding:3px 4px; color:#dbeafe; font-size:14px; font-weight:600; }"
         )
 
@@ -8475,11 +8484,11 @@ QWidget#ClientUIRoot {{
         self.finishInventoryOverlay.layout().addWidget(title_row)
 
         self.finishInventoryInstruction = QLabel(
-            "Review expected returns. Actual count is optional; blank rows print the expected balance."
+            "Enter an actual count to print it. Leave it blank to print the expected balance."
         )
         self.finishInventoryInstruction.setObjectName("FinishInventoryInstruction")
         self.finishInventoryInstruction.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.finishInventoryInstruction.setFixedHeight(34)
+        self.finishInventoryInstruction.setFixedHeight(32)
         self.finishInventoryOverlay.layout().addWidget(self.finishInventoryInstruction)
 
         summary_section = QFrame()
@@ -8518,7 +8527,7 @@ QWidget#ClientUIRoot {{
             summary_cards.layout().addWidget(card, 1)
             self.finishInventorySummaryLabels[key] = value
         summary_section.layout().addWidget(summary_cards)
-        summary_section.setFixedHeight(82)
+        summary_section.setFixedHeight(74)
         self.finishInventoryOverlay.layout().addWidget(summary_section)
 
         totals_section = QFrame()
@@ -8547,12 +8556,19 @@ QWidget#ClientUIRoot {{
             )
             totals_section.layout().addWidget(label, 1)
             self.finishInventoryTotalLabels[key] = label
-        totals_section.setFixedHeight(60)
+        totals_section.setFixedHeight(50)
         self.finishInventoryOverlay.layout().addWidget(totals_section)
 
-        table_title = QLabel("RETURN INVENTORY — BUTAL + PRODUCT PART EXCESS")
+        table_heading = QHBoxLayout()
+        table_title = QLabel("RETURN INVENTORY")
         table_title.setObjectName("FinishInventorySection")
-        self.finishInventoryOverlay.layout().addWidget(table_title)
+        table_heading.addWidget(table_title)
+        table_heading.addStretch(1)
+        self.finishInventoryRange = QLabel()
+        self.finishInventoryRange.setObjectName("FinishInventoryFooter")
+        self.finishInventoryRange.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        table_heading.addWidget(self.finishInventoryRange)
+        self.finishInventoryOverlay.layout().addLayout(table_heading)
         self.finishInventoryTable = QTableWidget(0, 8)
         self.finishInventoryTable.setHorizontalHeaderLabels([
             "#", "RETURN TYPE", "SKU / QR PRODUCT", "EXPECTED BALANCE",
@@ -8581,25 +8597,13 @@ QWidget#ClientUIRoot {{
         self.finishInventoryTable.setFixedHeight(100)
         self.finishInventoryOverlay.layout().addWidget(self.finishInventoryTable, 1)
 
-        self.finishInventorySavedHint = QLabel(
-            "Saved with Finish Job: expected balance • optional actual count • difference • printed quantity"
-        )
-        self.finishInventorySavedHint.setStyleSheet("color:#bbf7d0; font-size:13px; font-weight:600;")
-        self.finishInventoryOverlay.layout().addWidget(self.finishInventorySavedHint)
-        self.finishInventoryRule = QLabel(
-            "Blank Actual = print Expected Balance     |     Entered Actual = print Actual Count"
-        )
-        self.finishInventoryRule.setObjectName("FinishInventoryRule")
-        self.finishInventoryRule.setAlignment(Qt.AlignmentFlag.AlignRight)
-        self.finishInventoryOverlay.layout().addWidget(self.finishInventoryRule)
-
         footer = QWidget()
         footer.setStyleSheet("background:transparent; border:none;")
         footer.setLayout(QHBoxLayout())
         footer.layout().setContentsMargins(0, 0, 0, 0)
         footer.layout().setSpacing(8)
-        nav = QLabel("Scan PREV / NEXT to select a row")
-        nav.setObjectName("FinishInventoryFooter")
+        self.finishInventoryNav = QLabel("Scan PREV / NEXT to select a row")
+        self.finishInventoryNav.setObjectName("FinishInventoryFooter")
         decimal = QLabel("Numpad enters Actual • Custom 01 adds decimal • BACKSPACE corrects")
         decimal.setObjectName("FinishInventoryFooter")
         self.finishInventoryProgress = QLabel("ROW 0 OF 0")
@@ -8610,7 +8614,7 @@ QWidget#ClientUIRoot {{
             "background:#166534; border:1px solid #22c55e; border-radius:8px; "
             "color:#ffffff; font-size:15px; font-weight:700; padding:5px 10px;"
         )
-        footer.layout().addWidget(nav)
+        footer.layout().addWidget(self.finishInventoryNav)
         footer.layout().addWidget(decimal, 1)
         footer.layout().addWidget(self.finishInventoryProgress)
         footer.layout().addWidget(self.finishInventoryConfirm)
@@ -8619,13 +8623,23 @@ QWidget#ClientUIRoot {{
         self.finishInventoryOverlay.hide()
         self.finishInventoryOverlay.raise_()
 
+    def _finish_inventory_max_height(self) -> int:
+        return max(1, min(760, self.height() - 48))
+
+    def _finish_inventory_rows_per_page(self) -> int:
+        table = self.finishInventoryTable
+        layout = self.finishInventoryOverlay.layout()
+        available = self._finish_inventory_max_height() - (
+            layout.sizeHint().height() - table.minimumHeight()
+        ) - FINISH_INVENTORY_TABLE_CHROME
+        return max(1, available // FINISH_INVENTORY_ROW_HEIGHT)
+
     def _position_finish_inventory_overlay(self) -> None:
         if not hasattr(self, "finishInventoryOverlay"):
             return
-        row_count = len(getattr(self, "_pending_finish_excess_rows", []) or [])
         w = max(1, min(1240, self.width() - 48))
-        desired_h = 315 + (max(1, row_count) * 54)
-        h = max(1, min(max(400, desired_h), 760, self.height() - 48))
+        desired_h = self.finishInventoryOverlay.layout().sizeHint().height()
+        h = min(max(400, desired_h), self._finish_inventory_max_height())
         x = max(0, (self.width() - w) // 2)
         y = max(0, (self.height() - h) // 2)
         self.finishInventoryOverlay.setGeometry(x, y, w, h)
@@ -10176,13 +10190,10 @@ QWidget#ClientUIRoot {{
             })
         seen: Set[str] = set()
         for status in statuses:
-            status_keys = set(status.get("keys") or set())
+            status_part = status["part"]
             part = next((
                 candidate for candidate in parts
-                if status_keys.intersection(
-                    self._part_material_match_keys(candidate)
-                    | self._part_material_name_keys(candidate)
-                )
+                if self._same_part_material(status_part, candidate)
             ), {})
             identity = str(
                 part.get("part_product_id") or part.get("product_id")
@@ -10247,8 +10258,12 @@ QWidget#ClientUIRoot {{
         selected = max(0, min(int(self._pending_finish_excess_index or 0), max(0, len(rows) - 1)))
         self._pending_finish_excess_index = selected
         table = self.finishInventoryTable
-        table.setRowCount(len(rows))
-        for index, row in enumerate(rows):
+        rows_per_page = self._finish_inventory_rows_per_page()
+        page_start = (selected // rows_per_page) * rows_per_page
+        page_end = min(page_start + rows_per_page, len(rows))
+        table.setRowCount(page_end - page_start)
+        for table_index, row in enumerate(rows[page_start:page_end]):
+            index = page_start + table_index
             expected = float(row.get("expected_qty") or 0.0)
             actual = row.get("actual_qty")
             difference = row.get("difference_qty")
@@ -10291,12 +10306,20 @@ QWidget#ClientUIRoot {{
                     item.setForeground(QColor("#86efac"))
                 else:
                     item.setForeground(QColor("#eef2f8"))
-                table.setItem(index, column, item)
-            table.setRowHeight(index, 54)
-        # Keep this modal content-sized. The table only reserves space for the
-        # rows that actually exist instead of stretching into a large empty box.
-        visible_rows = max(1, len(rows))
-        table.setFixedHeight(46 + (visible_rows * 54))
+                table.setItem(table_index, column, item)
+            table.setRowHeight(table_index, FINISH_INVENTORY_ROW_HEIGHT)
+        visible_rows = max(1, page_end - page_start)
+        table.setFixedHeight(FINISH_INVENTORY_TABLE_CHROME + visible_rows * FINISH_INVENTORY_ROW_HEIGHT)
+        part_count = sum(row.get("return_type") != "BUTAL PACK" for row in rows)
+        part_label = "product part" if part_count == 1 else "product parts"
+        self.finishInventoryRange.setText(
+            f"Showing {page_start + 1}–{page_end} of {len(rows)} returns · {part_count} {part_label}"
+            if rows else "No returns"
+        )
+        remaining = len(rows) - page_end
+        self.finishInventoryNav.setText(
+            f"Scan PREV / NEXT · {remaining} more" if remaining else "Scan PREV / NEXT to select a row"
+        )
         self._pending_finish_excess_ready_to_print = True
         self.finishInventoryProgress.setText(
             f"ROW {selected + 1} OF {len(rows)}" if rows else "NO RETURN ROWS"
@@ -10325,7 +10348,7 @@ QWidget#ClientUIRoot {{
         self._pending_finish_excess_input = ""
         self._pending_finish_excess_ready_to_print = True
         self.finishInventoryInstruction.setText(
-            "Review expected returns. Actual count is optional; blank rows print the expected balance."
+            "Enter an actual count to print it. Leave it blank to print the expected balance."
         )
         job_payload = payload.get("job_payload") if isinstance(payload.get("job_payload"), dict) else {}
         ctx = self._extract_job_payload_context(job_payload)
@@ -10353,7 +10376,6 @@ QWidget#ClientUIRoot {{
         for key, (caption, value) in total_values.items():
             self.finishInventoryTotalLabels[key].setText(f"{caption}  {int(self._parse_number(value)):,}")
         self.finishOverlay.hide()
-        self._position_finish_inventory_overlay()
         self._set_background_blur(True)
         self._render_finish_job_excess_review()
         self.finishInventoryOverlay.show()
@@ -13912,7 +13934,7 @@ QWidget#ClientUIRoot {{
         s.raw_material_scans = list(segment.get("raw_material_scans") or [])
         s.raw_material_unique_keys = set(segment.get("raw_material_unique_keys") or [])
         self._sanitize_active_raw_material_inventory(s.raw_material_unique_keys)
-        s.product_pack_history_logs = list(segment.get("product_pack_history_logs") or [])
+        s.product_pack_history_logs = reconciled_pack_history(segment)
         s.product_pack_history_keys = {
             self._pack_history_key(row)
             for row in (s.product_pack_history_logs or [])
@@ -14296,7 +14318,7 @@ QWidget#ClientUIRoot {{
         s.pending_offline_main_qty_input = str(
             snap.get("pending_offline_main_qty_input") or ""
         )
-        s.product_pack_history_logs = list(snap.get("product_pack_history_logs") or [])
+        s.product_pack_history_logs = reconciled_pack_history(snap)
         s.product_pack_history_keys = {
             self._pack_history_key(row)
             for row in (s.product_pack_history_logs or [])
@@ -16767,7 +16789,7 @@ QWidget#ClientUIRoot {{
         # An explicit payload lookup must stay isolated (used for linked-job
         # identity and finished-record calculations).
         if isinstance(payload, dict):
-            return _rows_from_payload(payload)
+            return self._annotate_recipe_weight_shares(_rows_from_payload(payload))
 
         main_source_label = str(self.state.job_name or self.state.job_code or "MAIN JOB").strip()
         sources: List[tuple[str, str, Dict[str, Any]]] = [
@@ -16875,11 +16897,9 @@ QWidget#ClientUIRoot {{
                 + max(0.0, self._parse_number(log_row.get("qty")))
             )
         combined.extend(offline_parts.values())
-        return combined
+        return self._annotate_recipe_weight_shares(combined)
 
-    def _resolve_part_qty_per_unit(self, part: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        s = self.state
-        unit_kind = self._part_unit_kind(part)
+    def _job_recipe_part_rates(self, part: Optional[Dict[str, Any]]) -> tuple[float, float]:
         api_part_qty = 0.0
         derived_api_part_qty = 0.0
         if isinstance(part, dict):
@@ -16911,18 +16931,43 @@ QWidget#ClientUIRoot {{
                 requested_output_qty = self._parse_number(part.get("_job_requested_output_qty"))
                 if requested_part_qty > 0 and requested_output_qty > 0:
                     derived_api_part_qty = requested_part_qty / requested_output_qty
-        if isinstance(part, dict) and unit_kind == "pc":
-            if api_part_qty > 0:
-                return {
-                    "value": api_part_qty,
-                    "source": "job_api",
-                    "unit": "pc",
-                    "label": f"Job API ({api_part_qty:.4f} pc)",
-                }
+        explicit = api_part_qty if math.isfinite(api_part_qty) and api_part_qty > 0 else 0.0
+        derived = derived_api_part_qty if math.isfinite(derived_api_part_qty) and derived_api_part_qty > 0 else 0.0
+        return explicit, derived
+
+    def _annotate_recipe_weight_shares(self, parts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        by_job: Dict[str, List[Dict[str, Any]]] = {}
+        for part in parts:
+            part.pop("recipe_weight_share", None)
+            if self._part_unit_kind(part) == "kg" and not part.get("_validation_exempt"):
+                owner = self._normalize_job_code(part.get("required_from_job_code"))
+                by_job.setdefault(owner, []).append(part)
+        for materials in by_job.values():
+            if len(materials) == 1:
+                materials[0]["recipe_weight_share"] = 1.0
+                continue
+            rates = [explicit or derived for explicit, derived in map(self._job_recipe_part_rates, materials)]
+            total = sum(rates)
+            if all(rates) and math.isfinite(total):
+                for material, rate in zip(materials, rates):
+                    material["recipe_weight_share"] = rate / total
+        return parts
+
+    def _resolve_part_qty_per_unit(self, part: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        s = self.state
+        unit_kind = self._part_unit_kind(part)
+        api_part_qty, derived_api_part_qty = self._job_recipe_part_rates(part)
+        if unit_kind == "pc":
+            return {
+                "value": api_part_qty,
+                "source": "job_api" if api_part_qty > 0 else "missing",
+                "unit": "pc",
+                "label": f"Job API ({api_part_qty:.4f} pc)" if api_part_qty > 0 else "No part qty/unit",
+            }
         ext_weight = s.external_average_weight_grams
-        ext_unit = str(s.external_average_weight_unit or "g").strip() or "g"
-        if ext_weight is not None and ext_weight > 0:
-            ext_kg = float(ext_weight) / 1000.0
+        share = self._parse_number((part or {}).get("recipe_weight_share"))
+        if ext_weight is not None and math.isfinite(ext_weight) and ext_weight > 0 and 0 < share <= 1:
+            ext_kg = float(ext_weight) * share / 1000.0
             return {
                 "value": ext_kg,
                 "source": "app",
@@ -16936,25 +16981,18 @@ QWidget#ClientUIRoot {{
                 "unit": "kg",
                 "label": f"Job API default weight ({api_part_qty:.4f} kg)",
             }
-        if unit_kind == "kg" and derived_api_part_qty > 0:
+        if derived_api_part_qty > 0:
             return {
                 "value": derived_api_part_qty,
                 "source": "job_api_derived_weight",
                 "unit": "kg",
                 "label": f"Job API approved allocation ({derived_api_part_qty:.4f} kg)",
             }
-        if unit_kind == "kg":
-            return {
-                "value": 0.0,
-                "source": "missing",
-                "unit": "kg",
-                "label": "Waiting for part qty/unit",
-            }
         return {
             "value": 0.0,
             "source": "missing",
             "unit": "kg",
-            "label": "No part qty/unit",
+            "label": "Waiting for part qty/unit",
         }
 
     def _format_part_qty_per_unit_display(self, qty_value: float, unit_kind: str = "") -> str:
@@ -16984,6 +17022,43 @@ QWidget#ClientUIRoot {{
         if not text:
             return ""
         return re.sub(r"[^A-Z0-9]+", "", text)
+
+    def _material_identity(self, row: Optional[Dict[str, Any]]) -> tuple[str, str]:
+        row = row or {}
+        product_id = self._normalize_material_match_key(
+            row.get("part_product_id") or row.get("material_product_id")
+            or row.get("product_id") or row.get("material_code")
+        )
+        sku = self._normalize_material_match_key(
+            row.get("sku") or row.get("part_sku") or row.get("material_sku")
+            or row.get("product_sku") or row.get("job_part_sku")
+        )
+        return product_id, sku
+
+    def _same_part_material(
+        self, part: Optional[Dict[str, Any]], row: Dict[str, Any], *, allow_legacy_name: bool = False,
+    ) -> bool:
+        part_id, part_sku = self._material_identity(part)
+        row_id, row_sku = self._material_identity(row)
+        if part_id and row_id:
+            return part_id == row_id
+        if part_sku and row_sku:
+            return part_sku == row_sku
+        if (part_id or part_sku) and (row_id or row_sku):
+            return False
+        if (part_id or part_sku or row_id or row_sku) and not allow_legacy_name:
+            return False
+        part_names = self._part_material_name_keys(part)
+        row_names = self._part_material_name_keys(row) | self._raw_material_match_keys(row)
+        return bool(part_names.intersection(row_names))
+
+    def _part_stock_key(self, row: Dict[str, Any]) -> tuple[str, str]:
+        product_id, sku = self._material_identity(row)
+        if product_id:
+            return "product", product_id
+        if sku:
+            return "sku", sku
+        return "name", min(self._part_material_name_keys(row) | self._raw_material_match_keys(row), default="")
 
     def _part_material_match_keys(self, part: Optional[Dict[str, Any]]) -> Set[str]:
         keys: Set[str] = set()
@@ -17107,44 +17182,14 @@ QWidget#ClientUIRoot {{
     def _find_job_part_for_scan_item(self, item: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         if not isinstance(item, dict):
             return None
-        item_product_id = self._normalize_material_match_key(
-            item.get("material_product_id")
-            or item.get("product_id")
-            or item.get("material_code")
-        )
-        item_sku = self._normalize_material_match_key(
-            item.get("material_sku")
-            or item.get("sku")
-            or item.get("product_sku")
-            or item.get("part_sku")
-        )
-        for part in self._job_part_rows():
-            part_product_id = self._normalize_material_match_key(
-                part.get("part_product_id")
-                or part.get("product_id")
-                or part.get("material_code")
-            )
-            part_sku = self._normalize_material_match_key(
-                part.get("sku")
-                or part.get("part_sku")
-                or part.get("product_sku")
-                or part.get("material_sku")
-            )
-            if item_product_id and part_product_id and item_product_id == part_product_id:
-                return part
-            if item_sku and part_sku and item_sku == part_sku:
-                return part
-        if item_product_id or item_sku:
-            # Identified products must match a required part by Product ID or
-            # Product SKU. A similar display name is not sufficient.
-            return None
-        item_keys = self._raw_material_match_keys(item) | self._raw_material_name_keys(item)
-        if not item_keys:
-            return None
-        for part in self._job_part_rows():
-            part_keys = self._part_material_match_keys(part) | self._part_material_name_keys(part)
-            if item_keys.intersection(part_keys):
-                return part
+        parts = self._job_part_rows()
+        if any(self._material_identity(item)):
+            return next((part for part in parts if self._same_part_material(part, item)), None)
+        matches = [
+            part for part in parts if self._same_part_material(part, item, allow_legacy_name=True)
+        ]
+        if matches and len({self._part_stock_key(part) for part in matches}) == 1:
+            return matches[0]
         return None
 
     def _raw_material_matches_job_parts(self, row: Optional[Dict[str, Any]]) -> bool:
@@ -17299,19 +17344,18 @@ QWidget#ClientUIRoot {{
         return rows
 
     def _part_for_raw_material_row(self, row: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-        raw_name_keys = self._raw_material_name_keys(row)
-        raw_match_keys = self._raw_material_match_keys(row)
+        if not isinstance(row, dict):
+            return None
         owner_code = self._normalize_job_code(
             (row or {}).get("job_code")
             or (row or {}).get("raw_job_code")
             or (row or {}).get("po_number")
         )
-        matched_parts: List[Dict[str, Any]] = []
-        for part in self._job_part_rows():
-            if raw_match_keys and raw_match_keys.intersection(self._part_material_match_keys(part)):
-                matched_parts.append(part)
-            elif raw_name_keys and raw_name_keys.intersection(self._part_material_name_keys(part)):
-                matched_parts.append(part)
+        all_parts = self._job_part_rows()
+        matched_parts = [
+            part for part in all_parts
+            if self._same_part_material(part, row, allow_legacy_name=len(all_parts) == 1)
+        ]
         if owner_code:
             owned_part = next(
                 (
@@ -17324,8 +17368,10 @@ QWidget#ClientUIRoot {{
                 return owned_part
         if matched_parts:
             return matched_parts[0]
-        all_parts = self._job_part_rows()
-        return all_parts[0] if len(all_parts) == 1 else None
+        return (
+            all_parts[0] if len(all_parts) == 1 and not self._raw_material_match_keys(row)
+            else None
+        )
 
     def _raw_logs_for_part(
         self,
@@ -17340,7 +17386,12 @@ QWidget#ClientUIRoot {{
         part_keys = self._part_material_match_keys(part)
         if not part_keys:
             return rows if total_part_count <= 1 else []
-        matched = [row for row in rows if part_keys.intersection(self._raw_material_match_keys(row))]
+        matched = [
+            row for row in rows
+            if self._same_part_material(part, row, allow_legacy_name=total_part_count <= 1)
+        ]
+        if not matched and total_part_count <= 1:
+            matched = [row for row in rows if not any(self._material_identity(row)) and not self._raw_material_match_keys(row)]
         part_owner = self._normalize_job_code((part or {}).get("required_from_job_code"))
         if part_owner and matched:
             shared_rows = [
@@ -17368,7 +17419,7 @@ QWidget#ClientUIRoot {{
                 for row in matched
             ):
                 matched = []
-        return matched if matched or total_part_count > 1 else rows
+        return matched
 
     def _raw_qty_for_part(
         self,
@@ -17418,7 +17469,9 @@ QWidget#ClientUIRoot {{
                 if part_owner_code and entry_owner_code and part_owner_code != entry_owner_code:
                     continue
                 entry_keys = self._part_material_match_keys(entry)
-                if part_keys and entry_keys and not part_keys.intersection(entry_keys):
+                if part_keys and entry_keys and not self._same_part_material(
+                    part, entry, allow_legacy_name=total_part_count <= 1,
+                ):
                     continue
                 if part_keys and not entry_keys and total_part_count > 1:
                     continue
@@ -17470,6 +17523,8 @@ QWidget#ClientUIRoot {{
                 part_qty_per_unit = self._parse_number(row.get("part_qty_per_unit_kg")) if row_source == "app" else 0.0
                 if row_source == "app" and part_qty_per_unit <= 0:
                     part_qty_per_unit = self._parse_number(row.get("part_qty_per_unit_grams")) / 1000.0
+                if row_source == "app" and not row.get("recipe_weight_share"):
+                    part_qty_per_unit *= self._parse_number((part or {}).get("recipe_weight_share"))
             else:
                 part_qty_per_unit = self._parse_number(row.get("part_qty_per_unit"))
             if part_qty_per_unit <= 0:
@@ -17529,6 +17584,7 @@ QWidget#ClientUIRoot {{
                     "name": part.get("name") or part.get("part_name") or part.get("material_name") or None,
                     "part_product_id": part.get("part_product_id") or part.get("product_id") or None,
                     "unit": unit_kind,
+                    "recipe_weight_share": part.get("recipe_weight_share"),
                     "part_qty_per_unit": per_unit,
                     "part_qty_per_unit_kg": per_unit if is_weight else None,
                     "part_qty_per_unit_grams": per_unit * 1000.0 if is_weight else None,
@@ -17587,11 +17643,10 @@ QWidget#ClientUIRoot {{
 
     def _apply_weight_to_standard_pack_consumption(self, grams: float) -> int:
         kg_value = float(grams or 0.0) / 1000.0
-        if kg_value <= 0:
+        if not math.isfinite(kg_value) or kg_value <= 0:
             return 0
         changed = 0
-        s = self.state
-        for row in (s.product_pack_history_logs or []):
+        for row in (self.state.product_pack_history_logs or []):
             if not isinstance(row, dict):
                 continue
             entries = row.get("raw_part_consumption")
@@ -17599,25 +17654,31 @@ QWidget#ClientUIRoot {{
                 continue
             row_changed = False
             for entry in entries:
-                if not isinstance(entry, dict) or not (
-                    bool(entry.get("standard_pending_weight"))
-                    or bool(entry.get("weight_refresh_pending"))
-                ):
+                if not isinstance(entry, dict) or entry.get("unit") != "kg":
                     continue
+                if not (entry.get("standard_pending_weight") or entry.get("weight_refresh_pending")):
+                    continue
+                # A saved share preserves the recipe that was used at scan time.
+                share = self._parse_number(entry.get("recipe_weight_share"))
+                if not 0 < share <= 1 or "legacy_duplicate_app_weight_kg" in entry:
+                    continue
+                per_unit = kg_value * share
                 produced_units = self._parse_number(entry.get("produced_units"))
                 entry["standard_part_qty_per_unit_kg"] = entry.get("part_qty_per_unit_kg")
                 entry["temporary_part_qty_per_unit_kg"] = entry.get("part_qty_per_unit_kg")
-                entry["part_qty_per_unit_kg"] = kg_value
-                entry["part_qty_per_unit_grams"] = float(grams or 0.0)
+                entry["part_qty_per_unit"] = per_unit
+                entry["part_qty_per_unit_kg"] = per_unit
+                entry["part_qty_per_unit_grams"] = per_unit * 1000.0
                 entry["part_qty_per_unit_source"] = "app"
                 entry["standard_pending_weight"] = False
                 entry["weight_refresh_pending"] = False
+                entry["weight_needs_refresh"] = False
                 entry["temporary_weight"] = False
                 entry["weight_label"] = "SENT WEIGHT"
                 entry["weight_received_at"] = self.state.external_average_weight_received_at
                 entry["default_weight_replaced_at"] = datetime.now(timezone.utc).isoformat()
-                entry["used_qty_kg"] = produced_units * kg_value
-                entry["used_qty"] = produced_units * kg_value
+                entry["used_qty_kg"] = produced_units * per_unit
+                entry["used_qty"] = produced_units * per_unit
                 row_changed = True
             if row_changed:
                 first = next(
@@ -17630,14 +17691,18 @@ QWidget#ClientUIRoot {{
                 row["raw_part_qty_per_unit_kg"] = first.get("part_qty_per_unit_kg")
                 row["raw_part_qty_per_unit_grams"] = first.get("part_qty_per_unit_grams")
                 row["raw_part_qty_per_unit_source"] = first.get("part_qty_per_unit_source")
-                row["raw_part_qty_standard_pending_weight"] = False
-                row["raw_part_qty_weight_refresh_pending"] = False
+                row["raw_part_qty_standard_pending_weight"] = any(
+                    entry.get("standard_pending_weight") for entry in entries if isinstance(entry, dict)
+                )
+                row["raw_part_qty_weight_refresh_pending"] = any(
+                    entry.get("weight_refresh_pending") for entry in entries if isinstance(entry, dict)
+                )
                 changed += 1
         return changed
 
     def _apply_weight_to_standard_raw_material_logs(self, grams: float) -> int:
         kg_value = float(grams or 0.0) / 1000.0
-        if kg_value <= 0:
+        if not math.isfinite(kg_value) or kg_value <= 0:
             return 0
         changed = 0
         for row in (self.state.raw_material_logs or []):
@@ -17649,13 +17714,18 @@ QWidget#ClientUIRoot {{
             refresh_pending = bool(row.get("weight_refresh_pending"))
             if source == "app" and not refresh_pending:
                 continue
+            share = self._parse_number(row.get("recipe_weight_share"))
+            if not 0 < share <= 1:
+                continue
+            per_unit = kg_value * share
             row["standard_part_qty_per_unit_kg"] = row.get("part_qty_per_unit_kg")
             row["temporary_part_qty_per_unit_kg"] = row.get("part_qty_per_unit_kg")
-            row["part_qty_per_unit_kg"] = kg_value
-            row["part_qty_per_unit_grams"] = float(grams or 0.0)
+            row["part_qty_per_unit_kg"] = per_unit
+            row["part_qty_per_unit_grams"] = per_unit * 1000.0
             row["part_qty_per_unit_source"] = "app"
             row["weight_refresh_pending"] = False
             row["temporary_weight"] = False
+            row["weight_label"] = "SENT WEIGHT"
             row["part_qty_per_unit_weight_applied_at"] = datetime.now(timezone.utc).isoformat()
             changed += 1
         return changed
@@ -17677,7 +17747,6 @@ QWidget#ClientUIRoot {{
             job_output_qty=job_output_qty,
         )
         for row in statuses:
-            row_keys = set(row.get("keys") or set())
             row_owner = self._normalize_job_code(row.get("required_from_job_code"))
             incoming_used = 0.0
             for entry in incoming_entries:
@@ -17686,11 +17755,7 @@ QWidget#ClientUIRoot {{
                 entry_owner = self._normalize_job_code(entry.get("required_from_job_code"))
                 if row_owner and entry_owner and row_owner != entry_owner:
                     continue
-                entry_keys = (
-                    self._part_material_match_keys(entry)
-                    | self._part_material_name_keys(entry)
-                )
-                if row_keys and entry_keys and not row_keys.intersection(entry_keys):
+                if not self._same_part_material(row["part"], entry):
                     continue
                 incoming_used += max(
                     0.0,
@@ -17989,23 +18054,18 @@ QWidget#ClientUIRoot {{
         candidates.sort(key=lambda row: str(row.get("finished_at_utc") or row.get("ended_at_utc") or ""))
         latest = candidates[-1]
         current_parts = [row for row in self._job_part_rows() if isinstance(row, dict)]
-        allowed_part_keys: Set[str] = set()
-        for part in current_parts:
-            allowed_part_keys.update(self._part_material_match_keys(part))
-            allowed_part_keys.update(self._part_material_name_keys(part))
         # Never trust carryover rows merely because their parent finish-shift
         # record has the same job code.  Revalidate every material against the
         # freshly loaded job parts so contaminated/legacy rows cannot cross
         # into the new shift.
-        rows: List[Dict[str, Any]] = []
-        if allowed_part_keys:
-            for raw_row in latest.get("part_availability_carryover_logs") or []:
-                if not isinstance(raw_row, dict):
-                    continue
-                row_keys = self._raw_material_match_keys(raw_row)
-                row_keys.update(self._part_material_name_keys(raw_row))
-                if allowed_part_keys.intersection(row_keys):
-                    rows.append(dict(raw_row))
+        rows = [
+            dict(raw_row)
+            for raw_row in latest.get("part_availability_carryover_logs") or []
+            if isinstance(raw_row, dict) and any(
+                self._same_part_material(part, raw_row, allow_legacy_name=len(current_parts) == 1)
+                for part in current_parts
+            )
+        ]
 
         # A continued shift may use the last confirmed weighing-app value
         # immediately, but it remains temporary until a genuinely newer value
@@ -18023,12 +18083,12 @@ QWidget#ClientUIRoot {{
                         continue
                     candidate_grams = self._parse_number(entry.get("part_qty_per_unit_grams"))
                     if candidate_grams > 0 and not bool(entry.get("temporary_weight")):
-                        carried_weight_grams = candidate_grams
+                        share = self._parse_number(entry.get("recipe_weight_share"))
+                        carried_weight_grams = candidate_grams / share if 0 < share <= 1 else candidate_grams
                         break
                 if carried_weight_grams > 0:
                     break
         if carried_weight_grams > 0:
-            carried_weight_kg = carried_weight_grams / 1000.0
             s.external_average_weight_grams = carried_weight_grams
             s.external_average_weight_unit = str(latest.get("external_average_weight_unit") or "g")
             s.external_average_weight_received_at = latest.get("external_average_weight_received_at")
@@ -18041,8 +18101,18 @@ QWidget#ClientUIRoot {{
             for row in rows:
                 if str(row.get("unit") or "").strip().lower() != "kg":
                     continue
-                row["part_qty_per_unit_kg"] = carried_weight_kg
-                row["part_qty_per_unit_grams"] = carried_weight_grams
+                part = self._part_for_raw_material_row(row)
+                info = self._resolve_part_qty_per_unit(part)
+                share = (part or {}).get("recipe_weight_share")
+                if info["source"] != "app":
+                    row["recipe_weight_share"] = None
+                    row["part_qty_per_unit_source"] = info["source"]
+                    row["part_qty_per_unit_kg"] = info["value"]
+                    row["part_qty_per_unit_grams"] = None
+                    continue
+                row["recipe_weight_share"] = share
+                row["part_qty_per_unit_kg"] = info["value"]
+                row["part_qty_per_unit_grams"] = info["value"] * 1000.0
                 row["part_qty_per_unit_source"] = "app"
                 row["weight_refresh_pending"] = True
                 row["temporary_weight"] = True
@@ -18067,6 +18137,7 @@ QWidget#ClientUIRoot {{
         part_rows = list(self._job_part_rows())
         if not part_rows:
             return []
+        shared_storage = self._shared_product_part_storage_enabled()
         auto_part_keys = self._job_identity_auto_part_keys()
         raw_logs = [x for x in (self.state.raw_material_logs or []) if isinstance(x, dict)]
         produced_units = self._raw_consumption_unit_count(
@@ -18094,6 +18165,12 @@ QWidget#ClientUIRoot {{
                 fallback_part_qty_per_unit=float(part_qty_info.get("value") or 0.0),
                 pack_logs=self.state.product_pack_history_logs,
             )
+            if shared_storage:
+                raw_consumption["scanned_qty"] = sum(
+                    self._shared_storage_scan_qty(row) for row in raw_logs
+                    if self._same_part_material(part, row, allow_legacy_name=len(part_rows) == 1)
+                )
+                raw_consumption["available_qty"] = raw_consumption["scanned_qty"] - raw_consumption["used_qty"]
             keys = part_match_keys
             matching_logs = self._raw_logs_for_part(raw_logs, part, total_part_count=len(part_rows))
             latest_part_scan = max(
@@ -18119,6 +18196,7 @@ QWidget#ClientUIRoot {{
                     or "part"
                 ).strip() or "part",
                 "keys": {key for key in keys if key},
+                "part": part,
                 "storage_key": storage_key,
                 "required_from_job_code": self._normalize_job_code(
                     part.get("required_from_job_code")
@@ -18128,12 +18206,10 @@ QWidget#ClientUIRoot {{
                 "available_qty": float(raw_consumption.get("available_qty") or 0.0),
                 "latest_part_scan": latest_part_scan,
             })
-        if self._shared_product_part_storage_enabled():
-            shared_rows: Dict[str, Dict[str, Any]] = {}
+        if shared_storage:
+            shared_rows: Dict[tuple[str, str], Dict[str, Any]] = {}
             for row in statuses:
-                key = str(row.get("storage_key") or "").strip()
-                if not key:
-                    key = "|".join(sorted(str(x) for x in (row.get("keys") or set())))
+                key = self._part_stock_key(row["part"])
                 existing = shared_rows.get(key)
                 if existing is None:
                     existing = dict(row)
@@ -18162,20 +18238,6 @@ QWidget#ClientUIRoot {{
                 existing["latest_part_scan"] = max(
                     str(existing.get("latest_part_scan") or ""),
                     str(row.get("latest_part_scan") or ""),
-                )
-            for existing in shared_rows.values():
-                storage_keys = set(existing.get("keys") or set())
-                storage_logs = [
-                    row for row in raw_logs
-                    if storage_keys.intersection(self._raw_material_match_keys(row))
-                ]
-                existing["scanned_qty"] = sum(
-                    self._shared_storage_scan_qty(row)
-                    for row in storage_logs
-                )
-                existing["available_qty"] = (
-                    float(existing.get("scanned_qty") or 0.0)
-                    - float(existing.get("used_qty") or 0.0)
                 )
             statuses = list(shared_rows.values())
         return statuses
@@ -18379,6 +18441,7 @@ QWidget#ClientUIRoot {{
                 if str(part_qty_info.get("source") or "").strip().lower() == "app"
                 else None
             ),
+            "recipe_weight_share": (part or {}).get("recipe_weight_share"),
             "part_qty_per_unit_source": part_qty_info.get("source"),
             "weight_refresh_pending": bool(
                 unit_kind == "kg"
@@ -18535,7 +18598,7 @@ QWidget#ClientUIRoot {{
     def _apply_external_average_weight(self, average_grams: float, unit: str, sent_at: str = "", source: str = "app", sender: str = ""):
         grams = float(average_grams or 0.0)
         normalized_unit = str(unit or "g").strip() or "g"
-        if grams <= 0:
+        if not math.isfinite(grams) or grams <= 0:
             return
         kg_value = grams / 1000.0
         s = self.state
@@ -18629,6 +18692,13 @@ QWidget#ClientUIRoot {{
                 payload = response.json() if response.status_code == 200 else {}
                 rows = payload.get("items") if isinstance(payload, dict) else []
                 row = rows[0] if isinstance(rows, list) and rows and isinstance(rows[0], dict) else {}
+                if "supervisor_review_due_at_utc" in row:
+                    self.server_supervisor_review_due_received.emit(
+                        str(row.get("machine_code") or "").strip(),
+                        str(row.get("production_session_id") or "").strip(),
+                        str(row.get("job_code") or ""),
+                        str(row.get("supervisor_review_due_at_utc") or ""),
+                    )
                 weight = row.get("external_average_weight_grams")
                 received_at = str(row.get("external_average_weight_received_at") or "").strip()
                 marker = f"{machine_code}|{received_at}|{weight}"
@@ -19022,16 +19092,14 @@ QWidget#ClientUIRoot {{
             else:
                 valid = True
         else:
-            if same_mold:
-                error = "Change Mold requires a different mold. The scanned JOB uses the same mold."
-            elif current_mold and new_mold and not mold_changed:
-                error = "Change Mold requires a different mold."
-            elif not current_mold or not new_mold:
-                if same_product:
-                    error = "Change Mold cannot accept the same product with only a color change."
-                else:
-                    valid = True
+            current_product_id = current_identity["product_id"]
+            new_product_id = new_identity["product_id"]
+            if not current_product_id or not new_product_id:
+                error = "Change Mold requires a product ID on both the current and scanned JOB."
+            elif current_product_id == new_product_id:
+                error = "Change Mold requires a different product ID. The scanned JOB has the same product ID."
             else:
+                reason = "MOLD_CHANGE"
                 valid = True
         return {
             "reason": reason,
@@ -20290,7 +20358,7 @@ QWidget#ClientUIRoot {{
         s.raw_material_scans = list(existing_segment.get("raw_material_scans") or [])
         s.raw_material_unique_keys = set(existing_segment.get("raw_material_unique_keys") or [])
         self._sanitize_active_raw_material_inventory(s.raw_material_unique_keys)
-        s.product_pack_history_logs = list(existing_segment.get("product_pack_history_logs") or [])
+        s.product_pack_history_logs = reconciled_pack_history(existing_segment)
         s.product_pack_history_keys = {
             self._pack_history_key(row)
             for row in (s.product_pack_history_logs or [])
@@ -20756,26 +20824,10 @@ QWidget#ClientUIRoot {{
         # Validation-only linked jobs never enter part_rows.
         display_part_groups: List[List[Dict[str, Any]]] = []
         if self._shared_product_part_storage_enabled():
-            grouped_parts: Dict[str, List[Dict[str, Any]]] = {}
-            grouped_order: List[str] = []
+            grouped_parts: Dict[tuple[str, str], List[Dict[str, Any]]] = {}
             for part in part_rows:
-                product_id = self._normalize_material_match_key(
-                    part.get("part_product_id") or part.get("product_id")
-                )
-                sku = self._normalize_material_match_key(
-                    part.get("sku") or part.get("part_sku") or part.get("product_sku")
-                )
-                name = self._normalize_material_match_key(
-                    part.get("name") or part.get("part_name")
-                )
-                storage_key = f"SKU:{sku}" if sku else (
-                    f"ID:{product_id}" if product_id else f"NAME:{name}"
-                )
-                if storage_key not in grouped_parts:
-                    grouped_parts[storage_key] = []
-                    grouped_order.append(storage_key)
-                grouped_parts[storage_key].append(part)
-            display_part_groups = [grouped_parts[key] for key in grouped_order]
+                grouped_parts.setdefault(self._part_stock_key(part), []).append(part)
+            display_part_groups = list(grouped_parts.values())
         else:
             display_part_groups = [[part] for part in part_rows]
 
@@ -20783,7 +20835,7 @@ QWidget#ClientUIRoot {{
         # same physical product-part stock pool. For an ordinary job, or a
         # linked part required by only one job, show its live balance directly
         # in the existing required-part row's Available column.
-        separate_scanned_part_keys: Set[str] = set()
+        separate_scanned_parts: List[Dict[str, Any]] = []
         if self._shared_product_part_storage_enabled():
             for part_group in display_part_groups:
                 owner_codes = {
@@ -20794,13 +20846,7 @@ QWidget#ClientUIRoot {{
                 owner_codes.discard("")
                 if len(owner_codes) <= 1:
                     continue
-                for group_part in part_group:
-                    separate_scanned_part_keys.update(
-                        self._part_material_match_keys(group_part)
-                    )
-                    separate_scanned_part_keys.update(
-                        self._part_material_name_keys(group_part)
-                    )
+                separate_scanned_parts.extend(part_group)
 
         if hasattr(self, "jobPartsTable") and self.jobPartsTable is not None:
             if table_refresh_key != self._job_parts_table_refresh_key:
@@ -20844,39 +20890,14 @@ QWidget#ClientUIRoot {{
                         for group_part in part_group
                     ]
                     if self._shared_product_part_storage_enabled():
-                        storage_keys = set()
-                        for group_part in part_group:
-                            storage_keys.update(self._part_material_match_keys(group_part))
-                        shared_parts = [
-                            candidate
-                            for candidate in part_rows
-                            if storage_keys.intersection(
-                                self._part_material_match_keys(candidate)
-                            )
-                        ]
-                        storage_logs = [
-                            row for row in raw_logs
-                            if storage_keys.intersection(self._raw_material_match_keys(row))
-                        ]
                         scanned_raw_qty = sum(
                             self._shared_storage_scan_qty(row)
-                            for row in storage_logs
+                            for row in raw_logs
+                            if self._same_part_material(part, row, allow_legacy_name=len(part_rows) == 1)
                         )
                         used_raw_qty = sum(
-                            float(
-                                self._raw_consumption_for_part(
-                                    raw_logs,
-                                    shared_part,
-                                    produced_units,
-                                    total_part_count=len(part_rows),
-                                    fallback_part_qty_per_unit=float(
-                                        self._resolve_part_qty_per_unit(shared_part).get("value") or 0.0
-                                    ),
-                                    pack_logs=s.product_pack_history_logs,
-                                ).get("used_qty")
-                                or 0.0
-                            )
-                            for shared_part in shared_parts
+                            float(consumption.get("used_qty") or 0.0)
+                            for consumption in group_consumption
                         )
                     else:
                         scanned_raw_qty = float(group_consumption[0].get("scanned_qty") or 0.0)
@@ -20913,8 +20934,8 @@ QWidget#ClientUIRoot {{
                         request_part_display = f"{_fmt_number(job_used_raw_qty)} / {_fmt_number(request_part_qty)}"
                     else:
                         request_part_display = _fmt_number(job_used_raw_qty)
-                    show_separate_scanned_row = bool(
-                        separate_scanned_part_keys.intersection(part_keys)
+                    show_separate_scanned_row = any(
+                        self._same_part_material(part, candidate) for candidate in separate_scanned_parts
                     )
                     values = [
                         self._safe_text(part.get("sku"), "-"),
@@ -20935,39 +20956,21 @@ QWidget#ClientUIRoot {{
                 # Show matched scanned stock after the per-job requirements.
                 # Stock remains shared by material in multi-output mode; PACK
                 # consumption above remains locked to the QR's routed job.
-                matched_scan_groups: Dict[str, Dict[str, Any]] = {}
-                all_part_keys: Set[str] = set()
-                for part in part_rows:
-                    all_part_keys.update(self._part_material_match_keys(part))
-                    all_part_keys.update(self._part_material_name_keys(part))
+                matched_scan_groups: Dict[tuple[str, str], Dict[str, Any]] = {}
                 for log_row in raw_logs:
-                    log_keys = (
-                        self._raw_material_match_keys(log_row)
-                        | self._raw_material_name_keys(log_row)
-                    )
-                    if not all_part_keys.intersection(log_keys):
+                    if not any(self._same_part_material(part, log_row) for part in separate_scanned_parts):
                         continue
-                    if not separate_scanned_part_keys.intersection(log_keys):
-                        continue
-                    group_key = self._normalize_material_match_key(
-                        log_row.get("material_product_id")
-                        or log_row.get("product_id")
-                        or log_row.get("material_sku")
-                        or log_row.get("sku")
-                        or log_row.get("material_name")
-                        or log_row.get("material")
-                    )
-                    if not group_key:
+                    group_key = self._part_stock_key(log_row)
+                    if not group_key[1]:
                         continue
                     summary = matched_scan_groups.setdefault(group_key, {
                         "sku": log_row.get("material_sku") or log_row.get("sku") or "-",
                         "name": log_row.get("material_name") or log_row.get("material") or "Raw Material",
                         "unit": log_row.get("unit") or "pc",
                         "qty": 0.0,
-                        "match_keys": set(),
+                        "material_row": log_row,
                     })
                     summary["qty"] += max(0.0, self._parse_number(log_row.get("qty")))
-                    summary["match_keys"].update(log_keys)
                 for summary in matched_scan_groups.values():
                     r = self.jobPartsTable.rowCount()
                     self.jobPartsTable.insertRow(r)
@@ -20975,10 +20978,7 @@ QWidget#ClientUIRoot {{
                     matched_parts = [
                         part
                         for part in part_rows
-                        if set(summary.get("match_keys") or set()).intersection(
-                            self._part_material_match_keys(part)
-                            | self._part_material_name_keys(part)
-                        )
+                        if self._same_part_material(part, summary["material_row"])
                     ]
                     consumed_qty = sum(
                         float(
@@ -21149,6 +21149,7 @@ QWidget#ClientUIRoot {{
             duration_text = f"Job Duration: {hh:02d}:{mm:02d}:{ss:02d}"
         self.headerJobDuration.setText(duration_text)
         self.headerJobDuration.setVisible(bool(duration_text))
+        self._refresh_supervisor_review_notice()
         self._refresh_shift_rotation_notice(now_local)
         server_connected = bool(getattr(self, "_server_connection_ok", False))
         last_success_at = float(getattr(self, "_server_last_success_at", 0.0) or 0.0)
@@ -21157,6 +21158,40 @@ QWidget#ClientUIRoot {{
         if hasattr(self, "headerServerConnection"):
             self.headerServerConnection.set_connected(server_connected)
         self.headerDateTime.setText(now_local.strftime("%A | %b %d, %Y | %I:%M:%S %p"))
+
+    def _supervisor_review_session_key(self) -> tuple[str, str, str]:
+        s = self.state
+        return (
+            str(s.machine_code or "").strip(),
+            str(s.production_session_id or "").strip(),
+            self._normalize_job_code(s.job_code),
+        )
+
+    def _apply_server_supervisor_review_due(self, machine_code: str, session_id: str, job_code: str, due_at: str):
+        key = (machine_code, session_id, self._normalize_job_code(job_code))
+        if not all(key) or key != self._supervisor_review_session_key():
+            return
+        due = self._parse_utc_iso_datetime(due_at)
+        if due is not None and due.tzinfo is not None:
+            self._server_supervisor_review_due = (key, due)
+        else:
+            self._server_supervisor_review_due = None
+        self._refresh_supervisor_review_notice()
+
+    def _refresh_supervisor_review_notice(self):
+        schedule = self._server_supervisor_review_due
+        if schedule is not None and schedule[0] != self._supervisor_review_session_key():
+            self._server_supervisor_review_due = schedule = None
+        is_due = (
+            schedule is not None
+            and self.state.operator_id
+            and not self.state.supervisor_review_open
+            and schedule[1] <= datetime.now(timezone.utc)
+        )
+        text = "Supervisor review due. Notify your supervisor." if is_due else ""
+        if self.headerSupervisorNotice.text() != text:
+            self.headerSupervisorNotice.setText(text)
+            self.headerSupervisorNotice.setVisible(bool(text))
 
     def _set_header_supervisor_notice_style(self, level: str, *, flashing: bool, target: Optional[QLabel] = None):
         label = target or self.headerSupervisorNotice
@@ -22219,7 +22254,7 @@ QWidget#ClientUIRoot {{
             "CHANGE COLOR / MOLD",
             [
                 {"name": "CHANGE COLOR", "info": "Same product, different color"},
-                {"name": "CHANGE MOLD", "info": "Different product / mold"},
+                {"name": "CHANGE MOLD", "info": "Different product ID"},
             ],
             footer="Scan num_1 or num_2. Scan changecolormold~1 again to cancel.",
         )
@@ -26569,6 +26604,7 @@ QWidget#ClientUIRoot {{
                     if str(part_qty_info.get("source") or "").strip().lower() == "app"
                     else None
                 ),
+                "recipe_weight_share": (matched_part or {}).get("recipe_weight_share"),
                 "part_qty_per_unit_source": part_qty_info.get("source"),
                 "weight_refresh_pending": bool(
                     self._part_unit_kind(matched_part) == "kg"

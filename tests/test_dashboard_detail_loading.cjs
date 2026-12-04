@@ -19,11 +19,39 @@ const rendered = [];
 const openMachineDetail = row => rendered.push(row);
 const machineDetailSessionForDisplayedJob = row => row;
 const window = {setTimeout, clearTimeout};
+const approvedHandoff = {
+  record_type: 'SHIFT_PARTIAL',
+  reason: 'APPROVED_SHIFT_HANDOFF',
+  review_status: 'APPROVED',
+  job_key: 'handoff-1',
+  approved_by: 'Supervisor',
+  operator_name: 'Operator',
+  approved_at_utc: '2026-12-03T22:36:57Z',
+};
 const fetch = async url => {
-  assert.equal(url, '/api/active-sessions/M00009');
+  if(url === '/api/finished-jobs/detail?job_key=handoff-1'){
+    return {ok: true, json: async () => ({ok: true, item: approvedHandoff})};
+  }
+  assert.equal(url, '/api/active-sessions/M00009?dashboard=1');
   return {ok: true, json: async () => ({ok: true, item: detail})};
 };
 eval(source.slice(start, end));
+const reviewStart = source.indexOf('  async function openMachineLatestPartialReview(');
+const reviewEnd = source.indexOf('  function closeMachinePartials(', reviewStart);
+assert.ok(reviewStart >= 0 && reviewEnd > reviewStart);
+const recentMachinePartials = () => [approvedHandoff];
+const firstValue = (...values) => values.find(Boolean);
+const jobKeyOf = row => row.job_key;
+const document = {querySelector: () => null};
+const finishShiftViewSelect = null;
+const overlayReviewContinueBtn = null;
+const overlayReviewSubmitBtn = null;
+const openedReviews = [];
+const openApprovePrintOverlay = row => openedReviews.push(row);
+const setOverlayStep = step => assert.equal(step, 'review');
+const closeMachineDetail = () => {};
+const alert = message => assert.fail(message);
+eval(source.slice(reviewStart, reviewEnd));
 (async () => {
   await openMachineCard('M00009');
   assert.equal(rendered.length, 2);
@@ -34,4 +62,7 @@ eval(source.slice(start, end));
     assert.deepEqual(latestState.sessions[0][key], detail[key]);
   }
   console.log('PASS: machine detail loads pack, material, and downtime records from item response');
+  await openMachineLatestPartialReview('M00009', null, 'handoff-1');
+  assert.deepEqual(openedReviews, [approvedHandoff]);
+  console.log('PASS: approval-only records from Machine Details open the Finish Shift review');
 })().catch(error => {console.error(error); process.exitCode = 1;});

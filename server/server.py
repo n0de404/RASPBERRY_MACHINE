@@ -52,6 +52,7 @@ from mappings import (  # noqa: E402
     DEFAULT_QR_MAPPING_CONFIG,
     validate_qr_mapping_config,
 )
+from material_usage import reconciled_pack_history  # noqa: E402
 
 @asynccontextmanager
 async def _app_lifespan(app: FastAPI):
@@ -3983,6 +3984,57 @@ def save_finished_job(row: Dict[str, Any]) -> None:
         raise RuntimeError("finished_jobs SQL storage is unavailable")
 
 
+APPROVAL_ONLY_SHIFT_REASON = "APPROVED_SHIFT_HANDOFF"
+_APPROVED_SHIFT_HANDOFF_LOCK = threading.Lock()
+
+
+def _approved_shift_handoff_record(handoff: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    if (
+        str(handoff.get("record_type") or "") != "OPERATOR_HANDOFF"
+        or str(handoff.get("reason") or "") != "QR_SHIFT_HANDOFF"
+        or not all(handoff.get(key) for key in
+                   ("handoff_id", "machine_code", "job_code", "outgoing_operator_id", "approved_by"))
+        or not _parse_iso_utc(handoff.get("handoff_at_utc"))
+    ):
+        return None
+    ended_at = handoff["handoff_at_utc"]
+    return {
+        **{key: handoff.get(key) for key in (
+            "handoff_id", "client_id", "machine_code", "machine_name", "job_code", "job_name",
+            "production_session_id", "started_at_utc", "approved_by", "approved_by_code", "approved_by_role",
+        )},
+        "record_type": "SHIFT_PARTIAL",
+        "reason": APPROVAL_ONLY_SHIFT_REASON,
+        "operator_id": handoff["outgoing_operator_id"],
+        "operator_name": handoff.get("outgoing_operator_name"),
+        "ended_at_utc": ended_at,
+        "finished_at_utc": ended_at,
+        "approved_at_utc": ended_at,
+        "supervisor_name": handoff["approved_by"],
+        "review_status": "APPROVED",
+        **dict.fromkeys(_FINISHED_SQL_INT_COLUMNS, 0),
+    }
+
+
+def _save_approved_shift_handoff(handoff: Dict[str, Any]) -> bool:
+    row = _approved_shift_handoff_record(handoff)
+    if row is None:
+        return False
+    fields = ("finished_at_utc", "machine_code", "job_code", "operator_id")
+    identity = tuple(row.get(key) for key in fields)
+    with _APPROVED_SHIFT_HANDOFF_LOCK:
+        if any(
+            isinstance(existing, dict)
+            and existing.get("record_type") == "SHIFT_PARTIAL"
+            and tuple(existing.get(key) for key in fields) == identity
+            for existing in FINISHED_JOBS
+        ):
+            return False
+        save_finished_job(row)
+        FINISHED_JOBS.append(row)
+        return True
+
+
 def load_archived_jobs() -> List[Dict[str, Any]]:
     rows = _load_archived_jobs_sql()
     if isinstance(rows, list):
@@ -5027,7 +5079,10 @@ def build_user_kpis(
     """
     role_filter_key = str(role_filter or "all").strip().casefold()
     profile_id_key = str(profile_id or "").strip().casefold()
-    history_rows = [r for r in [*FINISHED_JOBS, *ARCHIVED_JOBS] if isinstance(r, dict)]
+    history_rows = [
+        row for row in [*FINISHED_JOBS, *ARCHIVED_JOBS]
+        if isinstance(row, dict) and row.get("reason") != APPROVAL_ONLY_SHIFT_REASON
+    ]
     active_rows = [s.to_dict() for s in SESSIONS.values()]
     profiles = [p for p in PROFILES if isinstance(p, dict)]
     if role_filter_key in ("operator", "operators"):
@@ -8570,6 +8625,7 @@ def _stored_production_session_ids(*row_sets: List[Dict[str, Any]]) -> set[str]:
 
 # Finished records are the durable closed-session registry. Rebuilding this set
 # at startup prevents delayed events from reopening a completed production run.
+CLOSED_SESSION_SYNC_REJECTIONS_LOGGED: set[tuple[str, str]] = set()
 CLOSED_PRODUCTION_SESSION_IDS: set[str] = _stored_production_session_ids(
     FINISHED_JOBS, ARCHIVED_JOBS
 )
@@ -8778,9 +8834,9 @@ def _dashboard_finished_summary(row: Dict[str, Any]) -> Dict[str, Any]:
     return {key: row.get(key) for key in fields if key in row}
 
 
-def _dashboard_finished_history() -> List[Dict[str, Any]]:
+def _dashboard_finished_history(max_rows: Optional[int] = None) -> List[Dict[str, Any]]:
     now = utc_now()
-    limit = DASHBOARD_INITIAL_HISTORY_LIMIT
+    limit = DASHBOARD_INITIAL_HISTORY_LIMIT if max_rows is None else max_rows
     if limit:
         recent: List[Dict[str, Any]] = []
         # A dashboard refresh only needs the newest summary rows. Walking the
@@ -8832,6 +8888,8 @@ def _pdr_month_summaries(month: str = "") -> Dict[str, Any]:
     rows: List[tuple[str, Dict[str, Any]]] = []
     for row in FINISHED_JOBS:
         if not isinstance(row, dict) or str(row.get("record_type") or "").strip().upper() != "SHIFT_PARTIAL":
+            continue
+        if row.get("reason") == APPROVAL_ONLY_SHIFT_REASON:
             continue
         stamp = _parse_iso_utc(row.get("finished_at_utc") or row.get("ended_at_utc"))
         if stamp is None or stamp < FINISHED_SHIFT_DISPLAY_CUTOFF_UTC or stamp > now:
@@ -8919,7 +8977,7 @@ def _finished_shift_material_usage(row: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Return pack-stamped material usage, repairing zero-weight and missing pack rows."""
     item = row if isinstance(row, dict) else {}
     pack_logs = [
-        pack for pack in (item.get("product_pack_history_logs") or [])
+        pack for pack in reconciled_pack_history(item)
         if isinstance(pack, dict) and not bool(pack.get("voided"))
     ]
     grouped: Dict[str, Dict[str, Any]] = {}
@@ -9020,6 +9078,8 @@ def _same_job_partial_raw_material_totals(session: Dict[str, Any]) -> Dict[str, 
         record_type = str(row.get("record_type") or "").strip().upper()
         row_time = str(row.get("finished_at_utc") or row.get("ended_at_utc") or "").strip()
         if record_type == "SHIFT_PARTIAL":
+            if row.get("reason") == APPROVAL_ONLY_SHIFT_REASON:
+                continue
             # When the report itself is a completed partial, only earlier
             # shifts belong in its prior totals. Active sessions have no
             # finished timestamp and continue to include every saved partial.
@@ -9281,7 +9341,7 @@ def _dashboard_product_part_shortages(row: Dict[str, Any], *, include_prior_part
     prior = item.get("prior_partial_raw_material_totals") if isinstance(item.get("prior_partial_raw_material_totals"), dict) else {}
     prior_rows = [r for r in (prior.get("rows") or []) if isinstance(r, dict)] if include_prior_partials else []
     scans = [r for r in (item.get("raw_material_logs") or []) if isinstance(r, dict) and not bool(r.get("voided"))]
-    packs = [r for r in (item.get("product_pack_history_logs") or []) if isinstance(r, dict) and not bool(r.get("voided"))]
+    packs = [r for r in reconciled_pack_history(item) if isinstance(r, dict) and not bool(r.get("voided"))]
     details: List[Dict[str, Any]] = []
     counted_parts: set[str] = set()
 
@@ -9362,7 +9422,7 @@ def _dashboard_recent_partials_by_machine(sessions: Any, limit: int = 4) -> Dict
             str(row.get("job_name") or "").strip().upper(),
         }
         job_keys.discard("")
-        if code and job_keys:
+        if code:
             targets[code] = job_keys
     grouped: Dict[str, List[Dict[str, Any]]] = {code: [] for code in targets}
     ordered = sorted(
@@ -9381,12 +9441,161 @@ def _dashboard_recent_partials_by_machine(sessions: Any, limit: int = 4) -> Dict
             str(row.get("job_name") or "").strip().upper(),
         }
         row_keys.discard("")
-        if not row_keys.intersection(targets[code]):
+        if row.get("reason") != APPROVAL_ONLY_SHIFT_REASON and not row_keys.intersection(targets[code]):
             continue
         summary = _dashboard_finished_summary(row)
         summary["job_key"] = _finished_job_key(row)
         grouped[code].append(summary)
     return grouped
+
+
+def _dashboard_current_job_shift_start(
+    session: MachineSession, recent_shifts: List[Dict[str, Any]], now: datetime,
+) -> datetime:
+    started, _ = _kpi_current_shift_window(now)
+    for value in [
+        session.job_started_at,
+        *(
+            row.get("finished_at_utc") or row.get("ended_at_utc")
+            for row in recent_shifts
+            if str(row.get("job_code") or "") == str(session.job_code or "")
+            and str(row.get("review_status") or "").upper() == "APPROVED"
+        ),
+    ]:
+        stamp = _parse_iso_utc(value)
+        if stamp is not None and started < stamp <= now:
+            started = stamp
+    return started
+
+
+def _supervisor_review_schedule(session: MachineSession, now: datetime) -> Dict[str, str]:
+    schedule = {"last_supervisor_review_at_utc": "", "supervisor_review_due_at_utc": ""}
+    if not str(session.job_code or session.job_name or "").strip():
+        return schedule
+    job_started = _parse_iso_utc(session.job_started_at)
+    if job_started is not None and job_started > now:
+        return schedule
+    completed_reviews = (
+        _parse_iso_utc(row.get("closed_at_utc") or (
+            row.get("last_updated_at_utc") if str(row.get("status") or "").upper() == "CLOSED" else None
+        ))
+        for row in (session.supervisor_review_logs or [])
+        if isinstance(row, dict) and row.get("resolved") is not False
+    )
+    latest_review = max(
+        (stamp for stamp in completed_reviews if stamp is not None and stamp <= now
+         and (job_started is None or stamp >= job_started)),
+        default=None,
+    )
+    baseline = latest_review or job_started or _kpi_current_shift_window(now)[0]
+    return {
+        "last_supervisor_review_at_utc": latest_review.isoformat() if latest_review else "",
+        "supervisor_review_due_at_utc": (baseline + timedelta(hours=3)).isoformat(),
+    }
+
+
+def _dashboard_supervisor_shift_activity(
+    session: MachineSession, recent_shifts: List[Dict[str, Any]], now: datetime,
+) -> Dict[str, Any]:
+    started = _dashboard_current_job_shift_start(session, recent_shifts, now)
+    def in_shift(value: Any) -> bool:
+        stamp = _parse_iso_utc(value)
+        return stamp is not None and started <= stamp <= now
+
+    rotations = [
+        row for row in (session.supervisor_rotation_logs or [])
+        if isinstance(row, dict) and in_shift(row.get("checked_at_utc") or row.get("created_at_utc"))
+    ]
+    reviews = [
+        row for row in (session.supervisor_review_logs or [])
+        if isinstance(row, dict)
+        and in_shift(row.get("closed_at_utc") or row.get("last_updated_at_utc") or row.get("opened_at_utc"))
+    ]
+    last_check = session.last_supervisor_check_at_utc
+    has_last_check = in_shift(last_check)
+    return {
+        "supervisor_shift_started_at_utc": started.isoformat(),
+        **_supervisor_review_schedule(session, now),
+        "supervisor_rotation_count": len(rotations) or int(has_last_check),
+        "supervisor_rotation_summary_logs": [
+            {key: row.get(key) for key in
+             ("checked_at_utc", "created_at_utc", "supervisor_code", "supervisor_name", "supervisor_role")}
+            for row in rotations[-20:]
+        ],
+        "supervisor_review_summary_logs": [
+            {key: row.get(key) for key in (
+                "actor_code", "actor_name", "actor_role", "action", "status",
+                "opened_at_utc", "closed_at_utc", "last_updated_at_utc", "duration_seconds", "resolved",
+            )}
+            for row in reviews[-20:]
+        ],
+        "last_supervisor_check_at_utc": last_check if has_last_check else "",
+        "last_supervisor_check_code": session.last_supervisor_check_code if has_last_check else "",
+        "last_supervisor_check_name": session.last_supervisor_check_name if has_last_check else "",
+    }
+
+
+def _dashboard_shift_pack_progress(
+    session: MachineSession, recent_shifts: List[Dict[str, Any]], now: datetime,
+) -> Dict[str, Any]:
+    started = _dashboard_current_job_shift_start(session, recent_shifts, now)
+    job_started = _parse_iso_utc(session.job_started_at)
+    pack_total = max(0, int(session.pack_total or 0))
+    pack_count = dated_packs = 0
+    pack_size = 0.0
+    last_full_pack_at = None
+    for row in session.product_pack_history_logs or []:
+        if not isinstance(row, dict):
+            continue
+        status = str(row.get("status") or "").upper()
+        if row.get("voided") or status == "VOIDED":
+            continue
+        row_session = str(row.get("production_session_id") or "")
+        if session.production_session_id and row_session and row_session != session.production_session_id:
+            continue
+        main_qty = row.get("main_job_output_qty")
+        if main_qty is not None and _parse_number(main_qty) <= 0:
+            continue
+        scanned = _parse_iso_utc(row.get("scanned_at") or row.get("scanned_at_utc") or row.get("timestamp_utc"))
+        if scanned is not None and scanned <= now:
+            dated_packs += 1
+            if scanned >= started:
+                pack_count += 1
+            if status in {"", "ACTIVE"} and (last_full_pack_at is None or scanned >= last_full_pack_at):
+                qty = _parse_number(
+                    main_qty or row.get("scanned_pack_qty") or row.get("completed_pack_qty")
+                    or row.get("qty_q") or row.get("good_qty") or row.get("qty")
+                )
+                if math.isfinite(qty) and qty > 0:
+                    pack_size = qty
+                    last_full_pack_at = scanned
+
+    if dated_packs != pack_total:
+        pack_count = pack_total if job_started is not None and started == job_started else None
+
+    details = _extract_job_details_from_payload(session.job_payload)
+    job = _extract_job_record_from_payload(session.job_payload)
+    if not pack_size:
+        pack_size = _parse_number(
+            job.get("custom_03") or details.get("custom_03")
+            or job.get("packing_per_sales") or details.get("packing_per_sales")
+        )
+    cavity_value = _parse_number(
+        details.get("no_of_cavity") or job.get("no_of_cavity") or job.get("custom_04")
+    )
+    cavities = max(1, int(cavity_value)) if math.isfinite(cavity_value) else 1
+    if not math.isfinite(pack_size):
+        pack_size = 0.0
+    cycle = _parse_cycle_seconds(session.cycle_time_current)
+    units = _qty_per_shift_from_cycle(cycle, cavities)
+    return {
+        "pack_count": pack_count,
+        "target_packs": math.ceil(units / pack_size) if units and pack_size > 0 else None,
+        "cycle_seconds": cycle,
+        "cavities": cavities,
+        "units_per_shift": units,
+        "units_per_pack": pack_size if pack_size > 0 else None,
+    }
 
 
 def _state_payload(
@@ -9402,7 +9611,13 @@ def _state_payload(
     ]
     detailed = bool(include_session_details)
     sessions = [session.to_dict() if detailed else session.to_dashboard_dict() for session in selected]
+    recent_shifts = _dashboard_recent_partials_by_machine(sessions)
+    now = utc_now()
     for session, row in zip(selected, sessions):
+        shifts = recent_shifts.get(session.machine_code, [])
+        row.update(_dashboard_supervisor_shift_activity(session, shifts, now))
+        if session.machine_code not in MIXING_MACHINE_CODES:
+            row["shift_pack_progress"] = _dashboard_shift_pack_progress(session, shifts, now)
         calculation_row = {
             field.name: getattr(session, field.name)
             for field in fields(session)
@@ -9411,6 +9626,7 @@ def _state_payload(
         calculation_row["prior_partial_raw_material_totals"] = prior
         if detailed:
             row["prior_partial_raw_material_totals"] = prior
+            row["product_pack_history_logs"] = reconciled_pack_history(row)
         standard = _dashboard_standard_product_weight(calculation_row)
         row["standard_product_weight_kg"] = float(standard.get("weight_kg") or 0)
         row["standard_product_weight_source"] = str(standard.get("source") or "")
@@ -9439,13 +9655,14 @@ def _state_payload(
         "machine_status_overrides": MACHINE_STATUS_OVERRIDES,
         "machine_status_archive": MACHINE_STATUS_ARCHIVE,
         "machine_tonnage": _load_machine_tonnage_map(),
-        "recent_partial_shifts_by_machine": _dashboard_recent_partials_by_machine(sessions),
+        "recent_partial_shifts_by_machine": recent_shifts,
         "client_statuses": _client_status_rows(),
         "visible_machine_codes": SERVER_SETTINGS.get("visible_machine_codes", []),
         "planning_board": PLANNING_BOARD,
         "planning_queue_alerts": list(PLANNING_QUEUE_ALERTS.values()),
         "trial_board": TRIAL_BOARD,
         "server_time_utc": utc_now().isoformat(),
+        "finished_jobs_total": len(FINISHED_JOBS),
     }
     if include_history:
         payload["finished_jobs"] = _dashboard_finished_history()
@@ -9453,7 +9670,6 @@ def _state_payload(
         payload["archived_jobs"] = ARCHIVED_JOBS[-limit:] if limit else []
         payload["history_limited"] = False
         payload["finished_shift_cutoff_utc"] = FINISHED_SHIFT_DISPLAY_CUTOFF_UTC.isoformat()
-        payload["finished_jobs_total"] = len(FINISHED_JOBS)
         payload["archived_jobs_total"] = len(ARCHIVED_JOBS)
     return payload
 
@@ -9526,6 +9742,8 @@ async def broadcast_state(only_if_dirty: bool = False):
                     patch[key] = value
             changed = bool(changed_sessions or len(patch) > 3 or current_session_codes != set(previous_sessions))
             payload = current if current_session_codes != set(previous_sessions) else patch
+            if current["finished_jobs_total"] != previous.get("finished_jobs_total"):
+                payload = {**payload, "finished_jobs": _dashboard_finished_history(max_rows=50)}
         _LAST_BROADCAST_PAYLOAD = current
         _STATE_BROADCAST_LAST_AT = time.monotonic()
         if only_if_dirty and not changed:
@@ -10909,6 +11127,7 @@ DASHBOARD_HTML = r"""
     .review-inline-metrics .reject-emph { color: #d63b45; font-weight: 700; }
     .review-form-card { background: var(--ui-subtle); border: 1px solid var(--ui-border); border-radius: 16px; padding: 10px; width: min(760px, 100%); margin: 0 auto; }
     #approvePrintOverlay.approved-shift-report .overlay-card { width:min(860px, calc(100vw - 24px)); height:min(850px, calc(100vh - 20px)); max-height:calc(100vh - 20px); border-radius:12px; }
+    #approvePrintOverlay.shift-approval-record .overlay-card { width:min(640px, calc(100vw - 24px)); height:auto; }
     #approvePrintOverlay.approved-shift-report.linked-shift-report .overlay-card { width:min(1660px, calc(100vw - 24px)); }
     #approvePrintOverlay.approved-shift-report .overlay-head { padding:8px 12px; }
     #approvePrintOverlay.approved-shift-report .overlay-body { padding:8px; overflow:auto; background:var(--ui-subtle); }
@@ -13426,6 +13645,7 @@ DASHBOARD_HTML = r"""
     return machineCode;
   }
   let latestState = { sessions: [], active_ttl_seconds: 30 };
+  let nextSupervisorReviewDueMs = Infinity;
   let activePlanOverviewFactory = "F03";
   let planningBoard = { lanes: { BACKLOG: [] }, updated_at_utc: "" };
   function planningDateKey(value=new Date()){
@@ -16563,6 +16783,7 @@ Finished-job history will remain saved. This action cannot be undone.`)) return;
     const approvedShiftView = isReview && overlayReviewMode === "shift" && isApprovedShiftRecord(activeJobRow);
     const finishJobView = isReview && overlayReviewMode === "job";
     approvePrintOverlay?.classList.toggle("approved-shift-report", approvedShiftView);
+    approvePrintOverlay?.classList.toggle("shift-approval-record", approvedShiftView && isApprovalOnlyShift(activeJobRow));
     approvePrintOverlay?.classList.toggle("finish-job-report", finishJobView);
     overlayReviewStep.style.display = isReview ? "" : "none";
     overlayQrStep.style.display = isReview ? "none" : "";
@@ -16578,8 +16799,11 @@ Finished-job history will remain saved. This action cannot be undone.`)) return;
   function syncReviewSubslides(){
     const slides = [reviewSubslide1, reviewSubslide2, reviewSubslide3, reviewSubslide4, reviewSubslide5, reviewSubslide6];
     const approvedShiftView = overlayReviewMode === "shift" && isApprovedShiftRecord(activeJobRow);
+    const approvalOnly = approvedShiftView && isApprovalOnlyShift(activeJobRow);
     const finishJobView = overlayReviewMode === "job";
-    const visibleSlides = approvedShiftView
+    const visibleSlides = approvalOnly
+      ? slides.filter((el, idx) => el && idx === 0)
+      : approvedShiftView
       ? slides.filter((el, idx) => el && (idx === 0 || idx === 2))
       : finishJobView
       ? slides.filter((el, idx) => el && idx === 0)
@@ -16594,8 +16818,11 @@ Finished-job history will remain saved. This action cannot be undone.`)) return;
     if(active) active.classList.add("active");
     approvePrintOverlay?.classList.toggle(
       "portrait-shift-report",
-      Boolean(approvedShiftView && active === reviewSubslide1)
+      Boolean(approvedShiftView && !approvalOnly && active === reviewSubslide1)
     );
+    [overlayReviewPrevBtn, overlayReviewNextBtn, overlayReviewSlideStatus].forEach(el => {
+      if(el) el.style.display = approvalOnly ? "none" : "";
+    });
     if(overlayReviewPrevBtn) overlayReviewPrevBtn.disabled = reviewSlideIndex <= 0;
     if(overlayReviewNextBtn) overlayReviewNextBtn.disabled = reviewSlideIndex >= (visibleTotal - 1);
     if(overlayReviewSlideStatus){
@@ -18303,6 +18530,23 @@ Finished-job history will remain saved. This action cannot be undone.`)) return;
     return isShiftPartialRecord(row) && String(row?.review_status || "").toUpperCase() === "APPROVED";
   }
 
+  function isApprovalOnlyShift(row){
+    return String(row?.reason || "") === "APPROVED_SHIFT_HANDOFF";
+  }
+
+  function finishedShiftMetric(row, value){
+    return isApprovalOnlyShift(row) ? "—" : value;
+  }
+
+  function shiftHandoffApprovalHtml(row){
+    return `<div class="finished-grid">
+      <div><strong>Status:</strong> Approved</div>
+      <div><strong>Operator:</strong> ${esc(row.operator_name || displayNameForId(row.operator_id || "-"))}</div>
+      <div><strong>Approved by:</strong> ${esc(row.approved_by || "-")}</div>
+      <div><strong>Approved at:</strong> ${esc(fmtDateLocal(row.approved_at_utc || row.finished_at_utc))}</div>
+    </div><p>Production totals were not saved with this approval.</p>`;
+  }
+
   function finishedShiftJobName(row){
     const item = (row && typeof row === "object") ? row : {};
     const job = extractJobRecord(item) || {};
@@ -18368,12 +18612,12 @@ Finished-job history will remain saved. This action cannot be undone.`)) return;
                   <td>${esc(machineName)}</td>
                   <td>${esc(fmtDateLocal(r.finished_at_utc || r.ended_at_utc || ""))}</td>
                   <td>${esc(displayNameForId(r.operator_id || "-"))}</td>
-                  <td class="finished-list-output">${esc(mixingList ? (r.mixing_sack_count ?? r.pack_count ?? 0) : (r.pack_count ?? 0))}</td>
-                  <td class="finished-list-output">${esc(mixingList ? (r.mixing_kg_produced_shift ?? r.good_total ?? 0) : (r.total_good ?? r.partial_qty ?? 0))}</td>
-                  <td class="finished-list-output">${esc(r.reject_total ?? 0)}</td>
-                  <td class="finished-list-output">${esc(fmtDowntimeSeconds(r.downtime_last_seconds))}</td>
+                  <td class="finished-list-output">${esc(finishedShiftMetric(r, mixingList ? (r.mixing_sack_count ?? r.pack_count ?? 0) : (r.pack_count ?? 0)))}</td>
+                  <td class="finished-list-output">${esc(finishedShiftMetric(r, mixingList ? (r.mixing_kg_produced_shift ?? r.good_total ?? 0) : (r.total_good ?? r.partial_qty ?? 0)))}</td>
+                  <td class="finished-list-output">${esc(finishedShiftMetric(r, r.reject_total ?? 0))}</td>
+                  <td class="finished-list-output">${esc(finishedShiftMetric(r, fmtDowntimeSeconds(r.downtime_last_seconds)))}</td>
                   <td><span class="finished-badge">${esc(r.review_status || "PENDING")}</span></td>
-                  <td class="finished-list-action"><button class="approve-print-btn shift-review-btn" data-row-index="${idx}" type="button">${isApprovedShiftRecord(r) ? "View Shift" : "Review Shift"}</button></td>
+                  <td class="finished-list-action"><button class="approve-print-btn shift-review-btn" data-row-index="${idx}" type="button">${isApprovalOnlyShift(r) ? "View Approval" : isApprovedShiftRecord(r) ? "View Shift" : "Review Shift"}</button></td>
                 </tr>
               `;
             }).join("")}
@@ -18387,7 +18631,7 @@ Finished-job history will remain saved. This action cannot be undone.`)) return;
       const machineCode = String(r.machine_code || "").trim();
       const machineName = r.machine_name || MACHINE_NAME_MAP[machineCode] || machineCode || "-";
       const rawLogs = Array.isArray(r.raw_material_logs) ? r.raw_material_logs : [];
-      const rawText = rawLogs.length
+      const rawText = isApprovalOnlyShift(r) ? "Production totals were not saved with this approval." : rawLogs.length
         ? rawLogs.map((x, rowIdx) => `${rowIdx+1}. ${x.material_name || x.material || "-"} | qty=${x.qty || 0}`).join("\n")
         : "No raw materials scanned.";
       const isMixing = String(r.client_mode || "").trim().toUpperCase() === "MIXING"
@@ -18407,16 +18651,16 @@ Finished-job history will remain saved. This action cannot be undone.`)) return;
             <div><strong>Operator:</strong> ${esc(displayNameForId(r.operator_id || "-"))}</div>
             <div><strong>Approved By:</strong> ${esc(r.approved_by || "-")}${r.approved_by_code ? ` (${esc(r.approved_by_code)})` : ""}</div>
             <div><strong>Approved At:</strong> ${esc(fmtDateLocal(r.approved_at_utc || ""))}</div>
-            <div><strong>${isMixing ? "Sack" : "Pack"}:</strong> ${esc(isMixing ? (r.mixing_sack_count ?? r.pack_count ?? 0) : (r.pack_count ?? 0))}</div>
-            <div><strong>${isMixing ? "Shift KG" : "Total Good"}:</strong> ${esc(isMixing ? (r.mixing_kg_produced_shift ?? r.good_total ?? 0) : (r.total_good ?? r.partial_qty ?? 0))}</div>
+            <div><strong>${isMixing ? "Sack" : "Pack"}:</strong> ${esc(finishedShiftMetric(r, isMixing ? (r.mixing_sack_count ?? r.pack_count ?? 0) : (r.pack_count ?? 0)))}</div>
+            <div><strong>${isMixing ? "Shift KG" : "Total Good"}:</strong> ${esc(finishedShiftMetric(r, isMixing ? (r.mixing_kg_produced_shift ?? r.good_total ?? 0) : (r.total_good ?? r.partial_qty ?? 0)))}</div>
             ${isMixing ? `<div><strong>KG Counter:</strong> ${esc(r.mixing_kg_counter_start ?? 0)} → ${esc(r.mixing_kg_counter_end ?? r.mixing_total_kg ?? 0)}</div>` : ""}
             ${isMixing ? `<div><strong>Sack Cycle Time:</strong> ${esc(sackCycleText)}</div>` : ""}
-            <div><strong>Reject:</strong> ${esc(r.reject_total ?? 0)}</div>
-            <div><strong>Downtime:</strong> ${esc(fmtDowntimeSeconds(r.downtime_last_seconds))}</div>
+            <div><strong>Reject:</strong> ${esc(finishedShiftMetric(r, r.reject_total ?? 0))}</div>
+            <div><strong>Downtime:</strong> ${esc(finishedShiftMetric(r, fmtDowntimeSeconds(r.downtime_last_seconds)))}</div>
           </div>
           <div class="raw-list">${esc(rawText)}</div>
           <div class="finished-actions">
-            <button class="approve-print-btn shift-review-btn" data-row-index="${idx}" type="button">${isApprovedShiftRecord(r) ? "View Shift" : "Review Shift"}</button>
+            <button class="approve-print-btn shift-review-btn" data-row-index="${idx}" type="button">${isApprovalOnlyShift(r) ? "View Approval" : isApprovedShiftRecord(r) ? "View Shift" : "Review Shift"}</button>
           </div>
         </div>
       `;
@@ -18424,7 +18668,7 @@ Finished-job history will remain saved. This action cannot be undone.`)) return;
   }
 
   function renderFinishedShiftJobProgress(rows){
-    const approved = (Array.isArray(rows) ? rows : []).filter(isApprovedShiftRecord);
+    const approved = (Array.isArray(rows) ? rows : []).filter(row => isApprovedShiftRecord(row) && !isApprovalOnlyShift(row));
     if(!finishedShiftJobProgress) return;
     if(!approved.length){
       finishedShiftJobProgress.innerHTML = '<div class="placeholder">No approved shift partials yet.</div>';
@@ -21461,8 +21705,11 @@ Finished-job history will remain saved. This action cannot be undone.`)) return;
     overlayReviewMode = isShiftPartialRecord(activeJobRow) ? "shift" : "job";
     if(overlayShiftHistoryBtn) overlayShiftHistoryBtn.style.display = overlayReviewMode === "shift" ? "" : "none";
     const approvedShiftViewAtOpen = overlayReviewMode === "shift" && isApprovedShiftRecord(activeJobRow);
+    const approvalOnly = approvedShiftViewAtOpen && isApprovalOnlyShift(activeJobRow);
     const approvePrintOverlayTitle = document.getElementById("approvePrintOverlayTitle");
-    if(approvePrintOverlayTitle) approvePrintOverlayTitle.textContent = approvedShiftViewAtOpen
+    if(approvePrintOverlayTitle) approvePrintOverlayTitle.textContent = approvalOnly
+      ? "Finish Shift Review"
+      : approvedShiftViewAtOpen
       ? "Production Shift Report"
       : (overlayReviewMode === "shift" ? "Review Shift" : "Finish Job Report");
     if(overlayReviewSubmitBtn) overlayReviewSubmitBtn.textContent = overlayReviewMode === "shift" ? "Approve & Continue" : "Save Review";
@@ -21478,7 +21725,9 @@ Finished-job history will remain saved. This action cannot be undone.`)) return;
     const approvedShiftView = overlayReviewMode === "shift" && isApprovedShiftRecord(activeJobRow);
     if(overlayReviewSummary) overlayReviewSummary.value = shiftPanels ? shiftPanels.summary : reviewSummaryText(activeJobRow);
     if(overlayReviewRejects) overlayReviewRejects.value = shiftPanels ? shiftPanels.rejects : reviewRejectsText(activeJobRow);
-    if(overlayReviewSummaryDisplay) overlayReviewSummaryDisplay.innerHTML = approvedShiftView
+    if(overlayReviewSummaryDisplay) overlayReviewSummaryDisplay.innerHTML = approvalOnly
+      ? shiftHandoffApprovalHtml(activeJobRow)
+      : approvedShiftView
       ? shiftDailyReportHtml(activeJobRow)
       : shiftPanels ? renderShiftGroupedPanelHtml(shiftPanels.summary, "No shift summary.")
       : finishJobDetailsHtml(activeJobRow);
@@ -21981,6 +22230,35 @@ Finished-job history will remain saved. This action cannot be undone.`)) return;
     return jobQty;
   }
 
+  function machineCardPackProgress(session, code){
+    const shift = session.shift_pack_progress;
+    let count = shift ? shift.pack_count : 0;
+    let target = shift?.target_packs;
+    let tooltip = target > 0
+      ? `Current job, this shift | ${shift.cycle_seconds} sec cycle | ${shift.cavities} cavities | ${shift.units_per_shift} units / 12-hour shift | ${shift.units_per_pack} units / pack`
+      : "Current job, this shift | Cycle time or pack quantity is unavailable";
+    if(session.is_test_machine){
+      count = Math.max(0, Number(session.pack_total || 0));
+      target = Math.max(1, Number(session.test_target_packs || 1));
+      tooltip = "Isolated test target configured in Server Settings";
+    }else if(isMixingMachine(code)){
+      count = Math.max(0, Number(session.pack_total || 0));
+      const cycle = positiveDashboardNumber(session.cycle_time_current);
+      const packQty = resolveMachinePackQty(session, code);
+      const units = cycle > 0 ? Math.floor((12 * 60 * 60) / cycle) : 0;
+      target = units > 0 && packQty > 0 ? Math.ceil(units / packQty) : 0;
+      tooltip = target > 0
+        ? `${cycle} sec cycle | ${units} units / 12-hour shift | ${packQty} units / pack`
+        : "Cycle time or pack quantity is not available";
+    }
+    const hasProgress = Number.isFinite(count) && target > 0;
+    const percent = hasProgress ? Math.min(100, Math.round((count / target) * 100)) : 0;
+    const countText = Number.isFinite(count)
+      ? (target > 0 ? `${count} / ${target} packs` : `${count} packs`)
+      : "Shift pack count unavailable";
+    return {countText, percent, percentText: hasProgress ? `${percent}%` : "—", tooltip};
+  }
+
   function meaningfulMachineAction(session){
     const text = String(session?.last_event || "").trim();
     if(!text) return "";
@@ -22000,6 +22278,10 @@ Finished-job history will remain saved. This action cannot be undone.`)) return;
     return text;
   }
 
+  function machineSupervisorReviewDueMs(session){
+    return Date.parse(String(session?.supervisor_review_due_at_utc || ""));
+  }
+
   function machineCardAlertMeta(s, code, css){
     const session = (s && typeof s === "object") ? s : {};
     if(css === "inactive") return {className:"", pills:[], speed:0, duration:0, primaryKind:"", supervisorMissing:false, supervisorDueAt:"", supervisorReason:""};
@@ -22013,47 +22295,28 @@ Finished-job history will remain saved. This action cannot be undone.`)) return;
     const shortageNames = Array.isArray(session.product_part_shortage_names)
       ? session.product_part_shortage_names.map(value => String(value || "").trim()).filter(Boolean)
       : [];
-    const jobStartedMs = Date.parse(String(session.job_started_at || ""));
-    const lastSupervisorMs = Date.parse(String(session.last_supervisor_check_at_utc || ""));
-    const hasRunningJob = Boolean(String(session.job_code || session.job_name || "").trim() && String(session.operator_id || "").trim());
-    const now = new Date();
-    const scheduledChecks = [11, 15]
-      .map(hour => {
-        const checkpoint = new Date(now);
-        checkpoint.setHours(hour, 0, 0, 0);
-        return checkpoint.getTime();
-      })
-      .filter(checkpointMs => checkpointMs <= now.getTime());
-    const latestScheduledCheckMs = scheduledChecks.length ? Math.max(...scheduledChecks) : NaN;
-    const missedScheduledCheck = Boolean(
-      hasRunningJob
-      && Number.isFinite(latestScheduledCheckMs)
-      && (!Number.isFinite(jobStartedMs) || jobStartedMs <= latestScheduledCheckMs)
-      && (!Number.isFinite(lastSupervisorMs) || lastSupervisorMs < latestScheduledCheckMs)
-    );
+    const now = Date.now();
+    const reviewDueMs = machineSupervisorReviewDueMs(session);
+    const overdue = reviewDueMs <= now;
     const supervisorMissing = Boolean(
       session.waiting_supervisor_qr
       || session.supervisor_review_open
-      || missedScheduledCheck
-      || (hasRunningJob && (!Number.isFinite(lastSupervisorMs) || (Number.isFinite(jobStartedMs) && lastSupervisorMs < jobStartedMs)))
+      || overdue
     );
     const reviewOpenedMs = Date.parse(String(
       session.current_supervisor_review?.opened_at_utc
       || session.supervisor_downtime_confirmation_started_at
       || ""
     ));
-    const supervisorDueMs = Number.isFinite(reviewOpenedMs)
-      ? reviewOpenedMs
-      : missedScheduledCheck
-        ? latestScheduledCheckMs
-        : jobStartedMs;
+    const supervisorDueMs = (session.waiting_supervisor_qr || session.supervisor_review_open)
+      && Number.isFinite(reviewOpenedMs) ? reviewOpenedMs : reviewDueMs;
     const supervisorReason = session.waiting_supervisor_qr
       ? "Supervisor QR is required."
       : session.supervisor_review_open
         ? "Supervisor review is still open."
-        : missedScheduledCheck
-          ? "Scheduled supervisor check is overdue."
-          : "This job has not been checked by a supervisor.";
+        : overdue
+          ? "Supervisor review is due."
+          : "";
     const manualStatus = String(machineStatusOverrideFor(code)?.status || "").trim();
     const maintenanceActive = Boolean(
       isMaintenanceSession(session)
@@ -22362,6 +22625,7 @@ Finished-job history will remain saved. This action cannot be undone.`)) return;
 
   function machinePartialFlags(row){
     const item = (row && typeof row === "object") ? row : {};
+    if(isApprovalOnlyShift(item)) return [{label:"Approval recorded", level:"ok"}];
     const flags = [];
     const reviewStatus = String(item.review_status || "PENDING").trim().toUpperCase();
     const rejects = Math.max(0, Number(item.reject_total || 0));
@@ -22381,29 +22645,22 @@ Finished-job history will remain saved. This action cannot be undone.`)) return;
     const source = session || {};
     const rows = machineSupervisorActivityRows(source);
     const rotationCount = Math.max(rows.filter(row => row.kind === "rotation").length, Number(source.supervisor_rotation_count || 0));
-    const reviews = rows.filter(row => row.kind === "review");
-    const started = Date.parse(String(source.job_started_at || ""));
-    const running = Boolean(source.job_code || source.job_name);
-    const checkpoints = [11, 15].map(hour => {
-      const time = new Date(now);
-      time.setHours(hour, 0, 0, 0);
-      return time.getTime();
-    }).filter(time => time <= now.getTime() && (!Number.isFinite(started) || time >= started));
-    const due = checkpoints.length ? Math.max(...checkpoints) : null;
-    const reviewedOnTime = reviews.some(row => Date.parse(String(row.at || "")) >= due);
-    const overdue = running && due !== null && !reviewedOnTime;
+    const reviews = rows.filter(row => row.kind === "review" && row.completed);
+    const due = machineSupervisorReviewDueMs(source);
+    const overdue = due <= now.getTime();
     const hasReview = reviews.length > 0;
-    const state = rotationCount > 0 && hasReview
+    const state = overdue
+      ? "overdue"
+      : rotationCount > 0 && hasReview
       ? "complete"
       : hasReview
         ? "review-only"
-        : overdue
-          ? "overdue"
-          : rotationCount > 0
+        : rotationCount > 0
             ? "rotation-only"
             : "pending";
     const description = {overdue:"Supervisor review overdue", complete:"Rotation check and review recorded", "review-only":"Review recorded; rotation check not recorded", "rotation-only":"Rotation checked; review pending", pending:"Supervisor activity pending"}[state];
-    return {rotationCount, reviewCount:reviews.length, state, title:`${rotationCount} rotation checks / ${reviews.length} reviews | ${description}`};
+    const dueText = Number.isFinite(due) ? ` | Review due ${fmtDateLocal(new Date(due).toISOString())}` : "";
+    return {rotationCount, reviewCount:reviews.length, state, title:`${rotationCount} rotation checks / ${reviews.length} reviews | ${description}${dueText}`};
   }
 
   // Exact header snapshot from PDR_EXCEL.xlsx; duplicate labels are intentional.
@@ -22690,6 +22947,7 @@ Finished-job history will remain saved. This action cannot be undone.`)) return;
       .filter(row => row && typeof row === "object")
       .map(row => ({
         kind: "review",
+        completed: row.resolved !== false && Boolean(row.closed_at_utc || String(row.status || "").toUpperCase() === "CLOSED"),
         title: "Supervisor review",
         person: String(row.actor_code || "").trim().toLowerCase() === "svisorreview~1"
           || String(row.actor_name || "").trim().toUpperCase() === "SUPERVISOR REVIEW"
@@ -22910,7 +23168,7 @@ Finished-job history will remain saved. This action cannot be undone.`)) return;
       return `<button class="machine-finish-shift-option" type="button" role="menuitem" data-machine-code="${escAttr(code)}" data-finish-shift-key="${escAttr(jobKey)}">
         <span class="shift-main">${esc(shiftLabel)} | ${esc(fmtDateLocal(endedAt))}</span>
         <span class="shift-status ${escAttr(statusClass)}">${esc(reviewStatus)}</span>
-        <span class="shift-meta">${esc(operator)} | Good ${esc(totalGood)} | Packs ${esc(row.pack_count ?? 0)}</span>
+        <span class="shift-meta">${esc(operator)} | ${isApprovalOnlyShift(row) ? `Approved by ${esc(row.approved_by || "-")}` : `Good ${esc(totalGood)} | Packs ${esc(row.pack_count ?? 0)}`}</span>
       </button>`;
     }).join("");
   }
@@ -22950,7 +23208,7 @@ Finished-job history will remain saved. This action cannot be undone.`)) return;
       ""
     );
     if(!jobKey){
-      alert("No saved Finish Shift record was found for this current job.");
+      alert("No saved Finish Shift record was found for this machine.");
       return;
     }
     const originalHtml = sourceButton?.innerHTML || "";
@@ -22998,7 +23256,7 @@ Finished-job history will remain saved. This action cannot be undone.`)) return;
     if(machinePartialTitle) machinePartialTitle.textContent = `${machineName} | ${currentJob}`;
     if(machinePartialSubtitle) machinePartialSubtitle.textContent = rows.length
       ? `${rows.length} saved Finish Shift partial${rows.length === 1 ? "" : "s"} for this same job | newest first`
-      : "No saved Finish Shift partials were found for this current job.";
+      : "No saved Finish Shift records were found for this machine.";
     machinePartialBody.innerHTML = rows.length ? rows.map(row => {
       const flags = machinePartialFlags(row);
       const rowClass = flags.some(flag => flag.level === "issue") ? "issue" : flags.some(flag => flag.level === "warning") ? "warning" : "";
@@ -23012,16 +23270,16 @@ Finished-job history will remain saved. This action cannot be undone.`)) return;
             <div class="machine-partial-job" title="${esc(finishedShiftJobName(row))}">${esc(finishedShiftJobName(row))}</div>
             <div class="machine-partial-meta">${esc(fmtDateLocal(endedAt))} | Shift ${esc(row.shift_index ?? "-")} | ${esc(operator)}</div>
           </div>
-          <div class="machine-partial-metrics">
+          ${isApprovalOnlyShift(row) ? `<div class="machine-partial-metrics">Approved by ${esc(row.approved_by || "-")}</div>` : `<div class="machine-partial-metrics">
             <div class="machine-partial-metric"><span class="k">Good</span><span class="v">${esc(row.total_good ?? row.partial_qty ?? row.good_total ?? 0)}</span></div>
             <div class="machine-partial-metric"><span class="k">Butal</span><span class="v">${esc(row.butal_total ?? 0)}</span></div>
             <div class="machine-partial-metric"><span class="k">Reject</span><span class="v">${esc(row.reject_total ?? 0)}</span></div>
             <div class="machine-partial-metric"><span class="k">Packs</span><span class="v">${esc(row.pack_count ?? 0)}</span></div>
             <div class="machine-partial-metric"><span class="k">Downtime</span><span class="v">${esc(fmtDowntimeSeconds(row.downtime_last_seconds))}</span></div>
-          </div>
+          </div>`}
           <div class="machine-partial-review">
             <div class="machine-partial-flags">${flags.map(flag => `<span class="machine-partial-flag ${escAttr(flag.level)}">${esc(flag.label)}</span>`).join("")}</div>
-            <button class="machine-partial-open" type="button" data-partial-job-key="${escAttr(jobKey)}">${reviewStatus === "APPROVED" ? "View shift" : "Review shift"}</button>
+            <button class="machine-partial-open" type="button" data-partial-job-key="${escAttr(jobKey)}">${isApprovalOnlyShift(row) ? "View approval" : reviewStatus === "APPROVED" ? "View shift" : "Review shift"}</button>
           </div>
         </article>`;
     }).join("") : '<div class="machine-partial-empty">No partial shifts have been saved for this machine yet.</div>';
@@ -23134,27 +23392,7 @@ Finished-job history will remain saved. This action cannot be undone.`)) return;
     const operatorText = manualStatus
       ? `${supervisor}${supervisorRole ? ` (${supervisorRole})` : ""}`
       : displayNameForId(s.operator_id || "-");
-    const cycleTimeSeconds = positiveDashboardNumber(s.cycle_time_current);
-    const packQty = resolveMachinePackQty(s, code);
-    const producedPerShift = cycleTimeSeconds > 0 ? Math.floor((12 * 60 * 60) / cycleTimeSeconds) : 0;
-    const targetPackCount = producedPerShift > 0 && packQty > 0
-      ? Math.ceil(producedPerShift / packQty)
-      : 0;
-    const effectiveTargetPackCount = s.is_test_machine
-      ? Math.max(1, Number(s.test_target_packs || 1))
-      : targetPackCount;
-    const currentPackCount = Math.max(0, Number(s.pack_total || 0));
-    const progressPct = effectiveTargetPackCount > 0
-      ? Math.max(0, Math.min(100, Math.round((currentPackCount / effectiveTargetPackCount) * 100)))
-      : 0;
-    const progressCountText = effectiveTargetPackCount > 0
-      ? `${currentPackCount} / ${effectiveTargetPackCount} packs`
-      : `${currentPackCount} packs`;
-    const progressTooltip = s.is_test_machine
-      ? "Isolated test target configured in Server Settings"
-      : targetPackCount > 0
-      ? `${cycleTimeSeconds} sec cycle | ${producedPerShift} units / 12-hour shift | ${packQty} units / pack`
-      : "Cycle time or pack quantity is not available";
+    const progress = machineCardPackProgress(s, code);
     const queueRow = (Array.isArray(latestState?.job_queue) ? latestState.job_queue : []).find(row =>
       String(row?.machine_code || "").trim() === String(code || "").trim()
       && (!s.job_code || String(row?.job_code || "").trim() === String(s.job_code || "").trim())
@@ -23246,11 +23484,11 @@ Finished-job history will remain saved. This action cannot be undone.`)) return;
             </div>
           ` : `
             <div class="machine-progress-row ${esc(css)}">
-              <div class="machine-progress-summary" title="${esc(progressTooltip)}">
-                <span class="machine-progress-count">${esc(progressCountText)}</span>
-                <strong>${esc(progressPct)}%</strong>
+              <div class="machine-progress-summary" title="${esc(progress.tooltip)}">
+                <span class="machine-progress-count">${esc(progress.countText)}</span>
+                <strong>${esc(progress.percentText)}</strong>
               </div>
-              <div class="machine-progress-track"><span class="machine-progress-fill" style="width:${esc(progressPct)}%"></span></div>
+              <div class="machine-progress-track"><span class="machine-progress-fill" style="width:${esc(progress.percent)}%"></span></div>
             </div>
           `}
         </div>
@@ -23293,6 +23531,10 @@ Finished-job history will remain saved. This action cannot be undone.`)) return;
   }
 
   function updateMachineStatusDurations(){
+    if(Date.now() >= nextSupervisorReviewDueMs){
+      nextSupervisorReviewDueMs = Infinity;
+      render(latestState);
+    }
     document.querySelectorAll(".machine-uptime[data-uptime-started]").forEach(el => {
       const startedMs = Date.parse(el.dataset.uptimeStarted || "");
       if(!Number.isFinite(startedMs)) return;
@@ -23379,6 +23621,10 @@ Finished-job history will remain saved. This action cannot be undone.`)) return;
     visibleMachineCodesState = (state && Array.isArray(state.visible_machine_codes)) ? state.visible_machine_codes : visibleMachineCodesState;
     timeEl.textContent = "Server UTC: " + (state.server_time_utc || "-");
     const sessions = state.sessions || [];
+    const nowMs = Date.now();
+    nextSupervisorReviewDueMs = Math.min(...sessions
+      .map(machineSupervisorReviewDueMs)
+      .filter(dueMs => dueMs > nowMs));
     const activeTtlSeconds = Number(state.active_ttl_seconds || 30);
     const byCode = Object.fromEntries(sessions.map(s => [String(s.machine_code || "").trim(), s]));
     const sessionCodes = sessions
@@ -23760,7 +24006,7 @@ Finished-job history will remain saved. This action cannot be undone.`)) return;
     const controller = typeof AbortController === "function" ? new AbortController() : null;
     const timeoutId = window.setTimeout(() => controller?.abort(), 8000);
     try{
-      const response = await fetch(`/api/active-sessions/${encodeURIComponent(machineCode)}`, {
+      const response = await fetch(`/api/active-sessions/${encodeURIComponent(machineCode)}?dashboard=1`, {
         cache:"no-store",
         signal:controller?.signal,
       });
@@ -26432,7 +26678,13 @@ def _durable_machine_activity_rows(sess: Optional[MachineSession]) -> List[Dict[
         message = f"Operator handoff | {outgoing}"
         if incoming:
             message += f" -> {incoming}"
-        add(row, "OPERATOR", message, "changed_at_utc", "ended_at_utc", "timestamp_utc", "started_at_utc")
+        if (
+            row.get("record_type") == "OPERATOR_HANDOFF"
+            and row.get("reason") == "QR_SHIFT_HANDOFF"
+            and row.get("approved_by")
+        ):
+            message = f"Finish Shift approved | {outgoing} | {row['approved_by']}"
+        add(row, "OPERATOR", message, "handoff_at_utc", "changed_at_utc", "ended_at_utc", "timestamp_utc", "started_at_utc")
 
     rows.sort(key=lambda row: str(row.get("timestamp_utc") or ""), reverse=True)
     return rows
@@ -27860,15 +28112,19 @@ async def api_event(req: Request):
                 "production_session_id": incoming_session_id,
                 "session": None,
             }
-        _append_server_app_log(
-            "closed_production_session_rejected",
-            {
-                "client_id": client_id,
-                "machine_code": machine_code,
-                "event_type": ev_type,
-                "production_session_id": incoming_session_id,
-            },
-        )
+        sync_rejection_key = (machine_code, incoming_session_id)
+        if ev_type != "SESSION_SYNC" or sync_rejection_key not in CLOSED_SESSION_SYNC_REJECTIONS_LOGGED:
+            if ev_type == "SESSION_SYNC":
+                CLOSED_SESSION_SYNC_REJECTIONS_LOGGED.add(sync_rejection_key)
+            _append_server_app_log(
+                "closed_production_session_rejected",
+                {
+                    "client_id": client_id,
+                    "machine_code": machine_code,
+                    "event_type": ev_type,
+                    "production_session_id": incoming_session_id,
+                },
+            )
         return JSONResponse(
             {
                 "ok": False,
@@ -28163,6 +28419,17 @@ async def api_event(req: Request):
     elif ev_type == "OPERATOR_HANDOFF":
         handoff = ev.get("operator_handoff")
         if isinstance(handoff, dict):
+            handoff = {
+                **handoff,
+                "client_id": client_id,
+                "machine_code": machine_code,
+                "machine_name": sess.machine_name,
+                "production_session_id": incoming_session_id or current_session_id,
+            }
+            try:
+                await asyncio.to_thread(_save_approved_shift_handoff, handoff)
+            except RuntimeError as exc:
+                return JSONResponse({"ok": False, "error": str(exc)}, status_code=503)
             rows = list(sess.operator_shift_logs or [])
             handoff_id = str(handoff.get("handoff_id") or "").strip()
             if handoff_id:
@@ -29105,7 +29372,7 @@ def _finish_job_cumulative_inventory(
 
     seen_consumption: set[str] = set()
     for detail in details:
-        for pack in detail.get("product_pack_history_logs") or []:
+        for pack in reconciled_pack_history(detail):
             if not isinstance(pack, dict) or bool(pack.get("voided")):
                 continue
             pack_identity = str(
@@ -29165,6 +29432,9 @@ def _finished_detail_with_prior_partials(
     include_activity: bool = False,
 ) -> Dict[str, Any]:
     detail = _load_history_detail_sql(row)
+    if detail.get("reason") == APPROVAL_ONLY_SHIFT_REASON:
+        return detail
+    detail["product_pack_history_logs"] = reconciled_pack_history(detail)
     record_type = str(detail.get("record_type") or "").strip().upper()
     if record_type == "SHIFT_PARTIAL":
         detail["prior_partial_raw_material_totals"] = (
@@ -29230,6 +29500,8 @@ def _finished_detail_with_prior_partials(
                 continue
             if str(candidate.get("record_type") or "").strip().upper() != "SHIFT_PARTIAL":
                 continue
+            if candidate.get("reason") == APPROVAL_ONLY_SHIFT_REASON:
+                continue
             if str(candidate.get("machine_code") or "").strip() != machine_code:
                 continue
             if str(candidate.get("job_code") or "").strip() != job_code:
@@ -29262,17 +29534,20 @@ def _finished_detail_with_prior_partials(
 def api_finished_jobs(page: int = 1, page_size: int = 50):
     safe_page = max(1, int(page or 1))
     safe_size = min(200, max(1, int(page_size or 50)))
-    summaries = [_dashboard_finished_summary(row) for row in FINISHED_JOBS if isinstance(row, dict)]
-    summaries.reverse()
+    rows = sorted(
+        (row for row in FINISHED_JOBS if isinstance(row, dict)),
+        key=lambda row: str(row.get("finished_at_utc") or row.get("ended_at_utc") or ""),
+        reverse=True,
+    )
     start = (safe_page - 1) * safe_size
     end = start + safe_size
     return {
         "ok": True,
-        "items": summaries[start:end],
+        "items": [_dashboard_finished_summary(row) for row in rows[start:end]],
         "page": safe_page,
         "page_size": safe_size,
-        "total": len(summaries),
-        "has_more": end < len(summaries),
+        "total": len(rows),
+        "has_more": end < len(rows),
     }
 
 
@@ -29337,7 +29612,9 @@ def api_archived_job_detail(job_key: str = ""):
         return JSONResponse({"ok": False, "error": "job_key is required"}, status_code=400)
     for row in reversed(ARCHIVED_JOBS):
         if isinstance(row, dict) and _finished_job_key(row) == key:
-            return {"ok": True, "item": _load_history_detail_sql(row)}
+            detail = _load_history_detail_sql(row)
+            detail["product_pack_history_logs"] = reconciled_pack_history(detail)
+            return {"ok": True, "item": detail}
     return JSONResponse({"ok": False, "error": "archived job was not found"}, status_code=404)
 
 
@@ -29375,7 +29652,7 @@ def api_active_sessions(client_id: str = "", machine_code: str = ""):
                 machine_scanned=True,
             )
         # This client_id + machine_code request is the five-second live
-        # connection/average-weight poll. Return only the fields that poll
+        # connection, average-weight and supervisor-reminder poll. Return only the fields that poll
         # consumes instead of serializing the full recovery snapshot. Startup
         # recovery uses client_id alone and an explicit machine scan uses
         # machine_code alone, so those full-detail paths remain unchanged.
@@ -29392,6 +29669,9 @@ def api_active_sessions(client_id: str = "", machine_code: str = ""):
                     "job_code": polled_session.job_code,
                     "job_name": polled_session.job_name,
                     "production_session_id": polled_session.production_session_id,
+                    "supervisor_review_due_at_utc": _supervisor_review_schedule(polled_session, utc_now())[
+                        "supervisor_review_due_at_utc"
+                    ],
                     "external_average_weight_grams": polled_session.external_average_weight_grams,
                     "external_average_weight_unit": polled_session.external_average_weight_unit,
                     "external_average_weight_received_at": polled_session.external_average_weight_received_at,
@@ -29420,13 +29700,18 @@ def api_active_sessions(client_id: str = "", machine_code: str = ""):
 
 
 @APP.get("/api/active-sessions/{machine_code}")
-def api_session_detail(machine_code: str):
+def api_session_detail(machine_code: str, dashboard: bool = False):
     refresh_active_sessions_from_file()
     code = str(machine_code or "").strip()
     sess = SESSIONS.get(code)
     if sess is None:
         return JSONResponse({"ok": False, "error": "Active session was not found"}, status_code=404)
-    return {"ok": True, "item": sess.to_dict()}
+    item = sess.to_dict()
+    item["product_pack_history_logs"] = reconciled_pack_history(item)
+    if dashboard:
+        recent_shifts = _dashboard_recent_partials_by_machine([item]).get(code, [])
+        item.update(_dashboard_supervisor_shift_activity(sess, recent_shifts, utc_now()))
+    return {"ok": True, "item": item}
 
 
 @APP.get("/api/client-status")

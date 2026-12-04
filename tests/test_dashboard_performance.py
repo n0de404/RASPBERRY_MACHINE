@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sys
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -15,6 +16,96 @@ import server as dashboard_server
 
 
 class DashboardPerformanceSafetyTests(unittest.TestCase):
+    def test_pack_card_counts_current_shift_and_uses_cavities(self):
+        server = dashboard_server
+        now = datetime(2026, 11, 28, 6, tzinfo=timezone.utc)
+        session = server.MachineSession(
+            client_id="RPI-TEST",
+            machine_code="M00009",
+            machine_name="IMM 309",
+            job_code="123",
+            job_started_at="2026-11-27T12:00:00+00:00",
+            pack_total=3,
+            cycle_time_current="32",
+            job_payload={"data": {"job_details": {"no_of_cavity": "2"}, "job": {"custom_03": "25"}}},
+            product_pack_history_logs=[
+                {"scanned_at": "2026-11-27T22:00:00+00:00", "scanned_pack_qty": 25},
+                {"scanned_at": "2026-11-28T02:00:00+00:00", "scanned_pack_qty": 25},
+                {"scanned_at": "2026-11-28T05:00:00+00:00", "scanned_pack_qty": 25},
+                {"scanned_at": "2026-11-28T05:20:00+00:00", "scanned_pack_qty": 25, "voided": True},
+                {"scanned_at": "2026-11-28T05:30:00+00:00", "main_job_output_qty": 0},
+            ],
+        )
+        shifts = [{"job_code": "123", "finished_at_utc": "2026-11-28T04:00:00+00:00", "review_status": "APPROVED"}]
+
+        progress = server._dashboard_shift_pack_progress(session, shifts, now)
+        self.assertEqual(progress["pack_count"], 1)
+        self.assertEqual(progress["target_packs"], 108)
+        self.assertEqual(progress["units_per_shift"], 2700)
+        self.assertEqual(session.pack_total, 3)
+
+        session.product_pack_history_logs.pop(0)
+        self.assertIsNone(server._dashboard_shift_pack_progress(session, shifts, now)["pack_count"])
+
+    def test_approved_handoff_is_saved_once_and_excluded_from_pdr_totals(self):
+        handoff = {
+            "record_type": "OPERATOR_HANDOFF",
+            "handoff_id": "OH-1",
+            "reason": "QR_SHIFT_HANDOFF",
+            "machine_code": "M00010",
+            "job_code": "123",
+            "outgoing_operator_id": "OP-1",
+            "handoff_at_utc": "2026-10-02T04:00:00+00:00",
+            "approved_by": "Supervisor",
+        }
+        server = dashboard_server
+        with patch.object(server, "FINISHED_JOBS", []), patch.object(server, "save_finished_job") as save:
+            self.assertFalse(server._save_approved_shift_handoff(dict(handoff, approved_by="")))
+            self.assertFalse(server._save_approved_shift_handoff(dict(handoff, reason="CHANGE_OPERATOR")))
+            self.assertTrue(server._save_approved_shift_handoff(handoff))
+            self.assertFalse(server._save_approved_shift_handoff(handoff))
+            save.assert_called_once()
+            row = server.api_finished_jobs()["items"][0]
+            self.assertEqual(row["review_status"], "APPROVED")
+            self.assertEqual(row["approved_at_utc"], handoff["handoff_at_utc"])
+            self.assertEqual(server._pdr_month_summaries()["items"], [])
+
+    def test_live_rotation_counts_start_at_the_latest_approved_shift(self):
+        now = datetime(2026, 10, 2, 6, tzinfo=timezone.utc)
+        before = "2026-10-02T02:00:00+00:00"
+        after = "2026-10-02T05:00:00+00:00"
+        handoff_at = "2026-10-02T04:00:00+00:00"
+        session = dashboard_server.MachineSession(
+            client_id="RPI-TEST",
+            machine_code="M00010",
+            machine_name="IMM 310",
+            job_code="123",
+            supervisor_rotation_count=2,
+            supervisor_rotation_logs=[{"checked_at_utc": value} for value in (before, after)],
+            supervisor_review_logs=[{"closed_at_utc": before}],
+        )
+        shifts = [{"job_code": "123", "finished_at_utc": handoff_at, "review_status": "APPROVED"}]
+        summary = dashboard_server._dashboard_supervisor_shift_activity(session, shifts, now)
+        self.assertEqual(summary["supervisor_shift_started_at_utc"], handoff_at)
+        self.assertEqual(summary["supervisor_rotation_count"], 1)
+        self.assertEqual(summary["supervisor_rotation_summary_logs"][0]["checked_at_utc"], after)
+        self.assertEqual(summary["supervisor_review_summary_logs"], [])
+        self.assertEqual(len(session.supervisor_rotation_logs), 2)
+
+        server = dashboard_server
+        finished_shift = dict(shifts[0], machine_code="M00010", record_type="SHIFT_PARTIAL")
+        with (
+            patch.object(server, "SESSIONS", {"M00010": session}),
+            patch.object(server, "FINISHED_JOBS", [finished_shift]),
+            patch.object(server, "refresh_active_sessions_from_file"),
+            patch.object(server, "utc_now", return_value=now),
+        ):
+            detail = server.api_session_detail("M00010", dashboard=True)["item"]
+            self.assertEqual({key: detail[key] for key in summary}, summary)
+            raw = server.api_session_detail("M00010")["item"]
+            self.assertEqual(raw["supervisor_rotation_count"], 2)
+            self.assertEqual(len(raw["supervisor_rotation_logs"]), 2)
+
     def test_dashboard_summary_does_not_copy_heavy_logs(self):
         session = dashboard_server.MachineSession(
             client_id="RPI-TEST",
@@ -35,6 +126,37 @@ class DashboardPerformanceSafetyTests(unittest.TestCase):
         self.assertEqual(len(session.product_pack_history_logs), 1)
         self.assertEqual(len(session.client_app_logs), 1)
         self.assertTrue(summary["summary_only"])
+
+    def test_dashboard_and_client_share_the_rolling_supervisor_review_deadline(self):
+        server = dashboard_server
+        now = datetime(2026, 12, 4, 4, tzinfo=timezone.utc)
+        session = server.MachineSession(
+            client_id="RPI-TEST",
+            machine_code="M00012",
+            machine_name="IMM 312",
+            job_code="123",
+            job_started_at="2026-12-04T02:00:00+00:00",
+            supervisor_review_logs=[
+                {"status": "CLOSED", "closed_at_utc": "2026-12-04T01:00:00+00:00"},
+                {"status": "OPEN", "last_updated_at_utc": "2026-12-04T03:10:00+00:00"},
+                {"status": "CLOSED", "closed_at_utc": "2026-12-04T03:30:00+00:00", "resolved": False},
+                {"status": "CLOSED", "closed_at_utc": "2026-12-04T04:10:00+00:00"},
+            ],
+        )
+        key = "supervisor_review_due_at_utc"
+        self.assertEqual(server._supervisor_review_schedule(session, now)[key], "2026-12-04T05:00:00+00:00")
+
+        session.supervisor_review_logs.append({"status": "CLOSED", "closed_at_utc": "2026-12-04T03:00:00+00:00"})
+        with (
+            patch.object(server, "SESSIONS", {"M00012": session}),
+            patch.object(server, "refresh_active_sessions_from_file"),
+            patch.object(server, "_update_client_status"),
+            patch.object(server, "utc_now", return_value=now),
+        ):
+            poll = server.api_active_sessions("RPI-TEST", "M00012")["items"][0]
+            dashboard = server._dashboard_supervisor_shift_activity(session, [], now)
+        self.assertEqual(poll[key], "2026-12-04T06:00:00+00:00")
+        self.assertEqual(dashboard[key], poll[key])
 
     def test_activity_ids_are_deterministic_and_merge_is_idempotent(self):
         session = dashboard_server.MachineSession(

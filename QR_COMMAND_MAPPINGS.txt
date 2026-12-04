@@ -53,9 +53,7 @@ CHANGE COLOR / CHANGE MOLD
   - Color must be different.
 
   CHANGE MOLD validation:
-  - Mold must be different, or the product must be different when mold data is
-    unavailable.
-  - Same product with only a different color is rejected.
+  - Both jobs must have a product ID, and those IDs must differ.
 
   Valid changes park the current job without finishing it. Scanning a previously
   parked job resumes its original session and totals. Finish Job closes the

@@ -57,6 +57,28 @@ class DashboardPartShortageTests(unittest.TestCase):
             script,
         )
 
+    def test_finished_shift_uses_reconciled_recipe_for_legacy_pack_usage(self):
+        shift = self.session_row()
+        shift.update(record_type="SHIFT_PARTIAL", job_code="123485", good_total=12, reject_total=5)
+        shift["job_payload"]["data"]["parts"] = [
+            {"part_product_id": 8335, "sku": "Z-RM-PP", "part_qty_per_unit": 0.4067},
+            {"part_product_id": 1655, "sku": "Z-RM-ADD", "part_qty_per_unit": 0.0203},
+        ]
+        entries = [
+            {
+                "part_product_id": part["part_product_id"], "sku": part["sku"], "unit": "kg",
+                "part_qty_per_unit_source": "app", "part_qty_per_unit_kg": 0.4241667,
+                "part_qty_per_unit_grams": 424.1667, "produced_units": 12, "used_qty_kg": 5.0900004,
+            }
+            for part in shift["job_payload"]["data"]["parts"]
+        ]
+        shift["product_pack_history_logs"] = [{"raw_part_consumption": entries}]
+        pp, additive = server._finished_shift_material_usage(shift)
+        self.assertAlmostEqual(pp["used_qty"], 4.848016774, places=8)
+        self.assertAlmostEqual(additive["used_qty"], 0.241983626, places=8)
+        self.assertEqual(shift["reject_total"], 5)
+        self.assertEqual(entries[1]["used_qty_kg"], 5.0900004)
+
 
 if __name__ == "__main__":
     unittest.main()
