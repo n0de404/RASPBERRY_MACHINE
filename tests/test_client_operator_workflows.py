@@ -1,6 +1,7 @@
 import os
 import inspect
 import sys
+import threading
 import unittest
 from copy import deepcopy
 from types import SimpleNamespace
@@ -435,7 +436,12 @@ class ClientOperatorWorkflowTests(unittest.TestCase):
         ui.push_event = Mock(return_value=True)
         ui.sync_session_snapshot_to_server = Mock()
 
-        ui._prepare_continuous_operator_handoff({"handoff_id": "OH-1"})
+        review = {"job_code": "JOB-100", "pack_count": 3, "good_total": 12}
+        ui.push_event.return_value = False
+        self.assertFalse(ui._prepare_continuous_operator_handoff({"handoff_id": "OH-1"}, [review]))
+        self.assertEqual(ui.state.operator_id, "OP-1 - First Operator")
+        ui.push_event.return_value = True
+        self.assertTrue(ui._prepare_continuous_operator_handoff({"handoff_id": "OH-1"}, [review]))
 
         self.assertIsNone(ui.state.operator_id)
         self.assertEqual(ui.state.production_session_id, "PS-CONTINUOUS")
@@ -446,6 +452,7 @@ class ClientOperatorWorkflowTests(unittest.TestCase):
         self.assertEqual(len(ui.state.raw_material_logs), 1)
         self.assertEqual(ui.state.raw_material_unique_keys, {"PART-1"})
         self.assertEqual(ui.push_event.call_args.args[0]["type"], "OPERATOR_HANDOFF")
+        self.assertEqual(ui.push_event.call_args.args[0]["shift_reviews"], [review])
 
     def test_active_reliever_has_priority_over_helper_manpower_count(self):
         ui = self._client()
@@ -481,6 +488,26 @@ class ClientOperatorWorkflowTests(unittest.TestCase):
         self.assertTrue(ui._operator_scan_ends_relief("OP-1"))
         self.assertTrue(ui._operator_scan_ends_relief("OP-2"))
         self.assertFalse(ui._operator_scan_ends_relief("OP-3"))
+
+    def test_pack_scan_updates_history_and_counters_under_the_snapshot_lock(self):
+        ui = self._client()
+        ui._pack_snapshot_lock = threading.Lock()
+        ui.state.pack_count = 221
+        ui.state.good_total = 7956
+        record = {"index": "222", "main_job_output_qty": 36}
+        allocation = {"special": True}
+
+        def check_linked_update(received):
+            self.assertTrue(ui._pack_snapshot_lock.locked())
+            self.assertIs(received, allocation)
+            self.assertEqual(ui.state.product_pack_history_logs, [record])
+            self.assertEqual((ui.state.pack_count, ui.state.good_total), (222, 7992))
+
+        ui._apply_normal_linkage_pack_allocation = Mock(side_effect=check_linked_update)
+        ui._commit_pack_scan(record, "pack-222", 1, 36, allocation)
+        self.assertFalse(ui._pack_snapshot_lock.locked())
+        self.assertIn("pack-222", ui.state.product_pack_history_keys)
+        ui._apply_normal_linkage_pack_allocation.assert_called_once()
 
     def test_offline_related_linked_pack_credits_both_jobs(self):
         ui = self._client()

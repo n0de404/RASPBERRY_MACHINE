@@ -781,9 +781,13 @@ class ClientRuntimeStore:
             return False
 
     def append_finished_record(self, kind: str, payload: Dict[str, Any]) -> bool:
+        return self.append_finished_records(kind, [payload])
+
+    def append_finished_records(self, kind: str, rows: Iterable[Dict[str, Any]]) -> bool:
         try:
             with self.transaction() as conn:
-                self._upsert_finished_conn(conn, str(kind or "").upper(), payload)
+                for payload in rows:
+                    self._upsert_finished_conn(conn, str(kind or "").upper(), payload)
             return True
         except Exception:
             return False

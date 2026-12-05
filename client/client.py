@@ -412,24 +412,6 @@ def _initialize_negative_carryover_policy() -> Dict[str, Any]:
     return policy
 
 
-def _append_finished_job_json(row: Dict[str, Any]) -> bool:
-    if not isinstance(row, dict):
-        return False
-    return RUNTIME_STORE.append_finished_record(
-        "FINISH_JOB",
-        _normalized_finished_job_row(row),
-    )
-
-
-def _append_finish_shift_json(row: Dict[str, Any]) -> bool:
-    if not isinstance(row, dict):
-        return False
-    return RUNTIME_STORE.append_finished_record(
-        "FINISH_SHIFT",
-        _normalized_finished_job_row(row),
-    )
-
-
 def _normalized_finished_job_row(row: Dict[str, Any]) -> Dict[str, Any]:
     src = dict(row or {}) if isinstance(row, dict) else {}
     out = dict(src)
@@ -3682,6 +3664,7 @@ class ClientUI(QWidget):
             if key
         )
         self._server_event_queue_lock = threading.Lock()
+        self._pack_snapshot_lock = threading.Lock()
         self._server_was_offline = False
         self._server_connection_ok = False
         self._server_sync_protocol = 0
@@ -10614,10 +10597,8 @@ QWidget#ClientUIRoot {{
             row["review_history"] = review_history
         self._show_bms_loading("Finishing Job...")
         try:
-            saved_ok = self._save_finished_job_local(finished_payload)
-            for row in linked_payloads:
-                saved_ok = self._save_finished_job_local(row) and saved_ok
-            if not saved_ok:
+            rows = [finished_payload, *linked_payloads]
+            if not RUNTIME_STORE.append_finished_records("FINISH_JOB", map(_normalized_finished_job_row, rows)):
                 self.status.setText("Finish save failed: active session kept for recovery.")
                 return
             self.push_event(
@@ -10650,14 +10631,20 @@ QWidget#ClientUIRoot {{
         shift_payload = dict(self._pending_shift_review_payload or {})
         if not shift_payload:
             return
+        reviews = [shift_payload, *self._pending_shift_review_linked_payloads]
+        previous_logs = self.state.operator_shift_logs
         handoff_row = self._record_operator_handoff(
             reason="QR_SHIFT_HANDOFF",
             reviewer=reviewer,
             reviewed_payload=shift_payload,
         )
+        if not self._prepare_continuous_operator_handoff(handoff_row, reviews):
+            self.state.operator_shift_logs = previous_logs
+            self._save_active_session_snapshot(force=True)
+            self.status.setText("Could not save the shift review. Scan Supervisor QR to retry.")
+            return
         self._finish_shift_cancel_snapshot = None
         self._hide_operator_shift_overlay()
-        self._prepare_continuous_operator_handoff(handoff_row)
         self.status.setText(
             f"Shift approved by {self._safe_text(reviewer.get('name'))}. "
             "The job and all production remain active. Scan the next OPERATOR QR."
@@ -12091,13 +12078,10 @@ QWidget#ClientUIRoot {{
             col_widget.set_snapshot([])
             setattr(self, last_attr, "")
 
-    def _save_finished_job_local(self, payload: Dict[str, Any]):
-        payload = _normalized_finished_job_row(payload)
-        if str(payload.get("record_type") or "").strip().upper() == RECORD_TYPE_SHIFT_PARTIAL:
-            saved_json = _append_finish_shift_json(payload)
-        else:
-            saved_json = _append_finished_job_json(payload)
-        return bool(saved_json)
+    def _save_finished_job_local(self, payload: Dict[str, Any]) -> bool:
+        row = _normalized_finished_job_row(payload)
+        kind = "FINISH_SHIFT" if row["record_type"] == RECORD_TYPE_SHIFT_PARTIAL else "FINISH_JOB"
+        return RUNTIME_STORE.append_finished_record(kind, row)
 
     def _load_local_job_records(self, job_code: str) -> List[Dict[str, Any]]:
         code = str(job_code or "").strip()
@@ -12212,6 +12196,11 @@ QWidget#ClientUIRoot {{
             return None
         ended_at_utc = datetime.now(timezone.utc).isoformat()
         started_at_utc = s.operator_shift_started_at or ended_at_utc
+        pdr_logs = [
+            row for row in (s.pdr_downtime_logs or [])
+            if isinstance(row, dict)
+            and started_at_utc <= str(row.get("started_at_utc") or "") < ended_at_utc
+        ]
         base_rejects = dict(s.operator_shift_baseline_reject_breakdown or {})
         now_rejects = dict(s.reject_breakdown or {})
         reject_delta: Dict[str, int] = {}
@@ -12371,9 +12360,10 @@ QWidget#ClientUIRoot {{
             "pdr_operator_reason_code": s.pdr_operator_reason_code,
             "pdr_operator_reason_text": s.pdr_operator_reason_text,
             "pdr_reason_segments": list(s.pdr_reason_segments or []),
-            "pdr_downtime_logs": list(s.pdr_downtime_logs or []),
-            "downtime_total_seconds": self._pdr_total_downtime_seconds(include_active=True),
-            "downtime_last_seconds": s.downtime_last_seconds,
+            "pdr_downtime_logs": pdr_logs,
+            "downtime_total_seconds": sum(max(0, int(self._parse_number(row.get("duration_seconds")))) for row in pdr_logs)
+            + (max(0, int(self._pdr_elapsed_seconds())) if s.downtime_active else 0),
+            "downtime_last_seconds": pdr_logs[-1].get("duration_seconds", 0) if pdr_logs else 0,
             "cycle_time_current": s.cycle_time_current,
             "cycle_time_change_logs": list(s.cycle_time_change_logs or []),
             "cycle_time_shift_avg_seconds": shift_avg_cycle_seconds,
@@ -12387,6 +12377,10 @@ QWidget#ClientUIRoot {{
             "external_average_weight_needs_refresh": bool(s.external_average_weight_needs_refresh),
             "maintenance_name": s.maintenance_name,
             "supervisor_name": s.supervisor_name,
+            "break_sessions": [
+                dict(row) for row in s.break_sessions or []
+                if isinstance(row, dict) and started_at_utc <= str(row.get("break_out_time") or "") < ended_at_utc
+            ],
             "job_payload": payload if isinstance(payload, dict) else {},
             "review_status": REVIEW_STATUS_PENDING,
             "review_history": [],
@@ -12470,8 +12464,15 @@ QWidget#ClientUIRoot {{
         ][-200:]
         return row
 
-    def _prepare_continuous_operator_handoff(self, handoff_row: Dict[str, Any]) -> None:
+    def _prepare_continuous_operator_handoff(
+        self, handoff_row: Dict[str, Any], reviews: Optional[List[Dict[str, Any]]] = None
+    ) -> bool:
         """Keep production continuous and wait for the next primary operator."""
+        if not self.push_event(
+            {"type": "OPERATOR_HANDOFF", "operator_handoff": handoff_row, "shift_reviews": reviews or []},
+            "OPERATOR HANDOFF - SCAN NEXT OPERATOR",
+        ):
+            return False
         s = self.state
         self._close_open_relief_for_operator_handoff()
         s.operator_id = None
@@ -12501,11 +12502,8 @@ QWidget#ClientUIRoot {{
         s.operator_shift_baseline_production_adjustment_logs_len = len(s.production_adjustment_logs or [])
         self._refresh_ui(force=True)
         self._save_active_session_snapshot(force=True)
-        self.push_event(
-            {"type": "OPERATOR_HANDOFF", "operator_handoff": dict(handoff_row or {})},
-            "OPERATOR HANDOFF - SCAN NEXT OPERATOR",
-        )
         self.sync_session_snapshot_to_server("SESSION SNAPSHOT SYNC (OPERATOR HANDOFF)")
+        return True
 
     def _pack_history_for_output_job(
         self,
@@ -12766,6 +12764,11 @@ QWidget#ClientUIRoot {{
                 s.machine_code, s.job_code, s.job_started_at, self._current_client_id()
             )
         product_identity = self._job_product_identity_from_payload(s.job_payload or {})
+        with self._pack_snapshot_lock:
+            pack_count = int(s.pack_count or 0)
+            good_total = int(s.good_total or 0)
+            pack_history = list(s.product_pack_history_logs or [])
+            linkage_jobs = [dict(row) for row in s.linkage_jobs or [] if isinstance(row, dict)]
         return {
             "saved_at_utc": datetime.now(timezone.utc).isoformat(),
             "client_id": self._current_client_id(),
@@ -12791,8 +12794,8 @@ QWidget#ClientUIRoot {{
             "current_break_session_id": str(s.current_break_session_id or ""),
             "break_out_time": s.break_out_time,
             "break_sessions": list(s.break_sessions or []),
-            "pack_count": int(s.pack_count or 0),
-            "good_total": int(s.good_total or 0),
+            "pack_count": pack_count,
+            "good_total": good_total,
             "butal_total": int(s.butal_total or 0),
             "reject_total": int(s.reject_total or 0),
             "reject_breakdown": dict(s.reject_breakdown or {}),
@@ -12916,7 +12919,7 @@ QWidget#ClientUIRoot {{
                 for row in self._build_part_availability_carryover_logs()
                 if isinstance(row, dict)
             ],
-            "product_pack_history_logs": list(s.product_pack_history_logs or []),
+            "product_pack_history_logs": pack_history,
             "butal_scan_logs": list(s.butal_scan_logs or []),
             "action_logs": list(getattr(self, "_action_logs", []) or []),
             "startup_reject_total": int(s.startup_reject_total or 0),
@@ -12945,7 +12948,7 @@ QWidget#ClientUIRoot {{
             "linkage_job_code": s.linkage_job_code,
             "linkage_job_name": s.linkage_job_name,
             "linkage_job_payload": dict(s.linkage_job_payload or {}),
-            "linkage_jobs": list(s.linkage_jobs or []),
+            "linkage_jobs": linkage_jobs,
             "prepack_mode_enabled": bool(s.prepack_mode_enabled),
             "prepack_active_job_code": s.prepack_active_job_code,
             "prepack_pack_qty": int(s.prepack_pack_qty or 0),
@@ -14551,6 +14554,7 @@ QWidget#ClientUIRoot {{
         return {
             "record_type": RECORD_TYPE_FINAL_JOB,
             "finished_at_utc": datetime.now(timezone.utc).isoformat(),
+            "started_at_utc": s.job_started_at,
             "client_id": self._current_client_id(),
             "machine_code": s.machine_code,
             "machine_name": _machine_display_name(s.machine_code, s.machine_name),
@@ -14606,6 +14610,8 @@ QWidget#ClientUIRoot {{
             "pdr_downtime_logs": list(s.pdr_downtime_logs or []),
             "downtime_total_seconds": self._pdr_total_downtime_seconds(include_active=True),
             "cycle_time_current": s.cycle_time_current,
+            "cycle_time_change_logs": list(s.cycle_time_change_logs or []),
+            "production_adjustment_logs": list(s.production_adjustment_logs or []),
             "machine_counter_start": self._parse_int_value(s.machine_counter_shift_start),
             "machine_counter_end": self._parse_int_value(s.machine_counter_current),
             "machine_counter_app_delta": self._machine_output_total_from_counts(
@@ -14708,6 +14714,7 @@ QWidget#ClientUIRoot {{
             payload = {
                 "record_type": RECORD_TYPE_FINAL_JOB,
                 "finished_at_utc": finished_at,
+                "started_at_utc": snap.get("job_started_at"),
                 "client_id": str(snap.get("client_id") or self._current_client_id()),
                 "machine_code": snap.get("machine_code") or self.state.machine_code,
                 "machine_name": snap.get("machine_name") or self.state.machine_name,
@@ -14734,6 +14741,7 @@ QWidget#ClientUIRoot {{
                 "operator_shift_logs": list(snap.get("operator_shift_logs") or []),
                 "job_payload": dict(snap.get("job_payload") or {}),
                 "cycle_time_current": snap.get("cycle_time_current"),
+                "cycle_time_change_logs": list(snap.get("cycle_time_change_logs") or []),
                 "machine_counter_start": snap.get("machine_counter_shift_start"),
                 "machine_counter_end": snap.get("machine_counter_current"),
                 "machine_counter_overwrite_logs": list(snap.get("machine_counter_overwrite_logs") or []),
@@ -24208,6 +24216,26 @@ QWidget#ClientUIRoot {{
             "job_output_qty": job_output_qty,
         }
 
+    def _commit_pack_scan(
+        self,
+        record: Optional[Dict[str, Any]],
+        pack_key: str,
+        pack_increment: int,
+        good_increment: int,
+        allocation: Optional[Dict[str, Any]],
+    ) -> None:
+        # Reconnect runs on the dispatcher thread and can request a snapshot
+        # while the Qt scanner callback is still recording this pack.
+        with self._pack_snapshot_lock:
+            s = self.state
+            if record is not None:
+                s.product_pack_history_logs.append(record)
+                if pack_key:
+                    s.product_pack_history_keys.add(pack_key)
+            s.pack_count += pack_increment
+            s.good_total += good_increment
+            self._apply_normal_linkage_pack_allocation(allocation)
+
     def _apply_normal_linkage_pack_allocation(self, allocation: Optional[Dict[str, Any]], direction: int = 1) -> None:
         if not isinstance(allocation, dict) or not bool(allocation.get("special")):
             return
@@ -29186,13 +29214,8 @@ QWidget#ClientUIRoot {{
                                 job_output_qty=carry_allocation.get("job_output_qty"),
                             )
                         self._populate_linked_parts_from_main_pack(pack_hist, main_new_good_qty, raw_s)
-                        s.product_pack_history_logs.append(pack_hist)
-                        if pack_key:
-                            s.product_pack_history_keys.add(pack_key)
+                        self._commit_pack_scan(pack_hist, pack_key, 1, main_new_good_qty, carry_allocation)
                         self._advance_floating_pack_qr_after_virtual_scan(raw_s)
-                        s.pack_count += 1
-                        s.good_total += main_new_good_qty
-                        self._apply_normal_linkage_pack_allocation(carry_allocation)
                         self._clear_last_shift_butal_carryover(scanned_job_code or s.job_code)
                         self._mark_live_cycle_scan_event(units=1)
                         self.status.setText(
@@ -29234,9 +29257,6 @@ QWidget#ClientUIRoot {{
                     else:
                         pack_hist["raw_consumption_pending_qty"] = int(qty or 0)
                     self._populate_linked_parts_from_main_pack(pack_hist, main_pack_qty, raw_s)
-                    s.product_pack_history_logs.append(pack_hist)
-                    if pack_key:
-                        s.product_pack_history_keys.add(pack_key)
                 carryover = self._current_job_last_shift_butal(scanned_job_code or s.job_code)
                 carried_butal_qty = int(carryover.get("qty") or 0)
                 if carried_butal_qty > 0:
@@ -29264,9 +29284,7 @@ QWidget#ClientUIRoot {{
                         else new_butal_qty
                     )
                     self._mark_pack_scan_accepted(qty)
-                    s.pack_count += 1
-                    s.good_total += main_new_good_qty
-                    self._apply_normal_linkage_pack_allocation(carry_allocation)
+                    self._commit_pack_scan(pack_hist, pack_key, 1, main_new_good_qty, carry_allocation)
                     self._advance_floating_pack_qr_after_virtual_scan(raw_s)
                     self._clear_last_shift_butal_carryover(scanned_job_code or s.job_code)
                     self._mark_live_cycle_scan_event(units=1)
@@ -29302,9 +29320,7 @@ QWidget#ClientUIRoot {{
                     return
                 self._mark_pack_scan_accepted(qty)
                 main_pack_increment = 1 if main_pack_qty > 0 else 0
-                s.pack_count += main_pack_increment
-                s.good_total += main_pack_qty
-                self._apply_normal_linkage_pack_allocation(pack_allocation)
+                self._commit_pack_scan(pack_hist, pack_key, main_pack_increment, main_pack_qty, pack_allocation)
                 self._advance_floating_pack_qr_after_virtual_scan(raw_s)
                 self._mark_live_cycle_scan_event(units=main_pack_qty if main_pack_qty > 0 else 1)
                 if bool(pack_allocation.get("special")):
@@ -30196,7 +30212,7 @@ QWidget#ClientUIRoot {{
                     outbound_payload["event_id"] = str(item.get("id") or "")
                     outbound_payload["event_created_at_utc"] = str(item.get("created_at_utc") or "")
                     endpoint = "/api/heartbeat" if event_type == "HEARTBEAT" else "/api/event"
-                    request_timeout = 15 if event_type in {"SESSION_SYNC", "FINISH_SHIFT", "FINISH_JOB"} else 3
+                    request_timeout = 15 if event_type in {"SESSION_SYNC", "FINISH_SHIFT", "FINISH_JOB", "OPERATOR_HANDOFF"} else 3
                     resp = requests.post(
                         f"{server_url}{endpoint}",
                         json=outbound_payload,
@@ -30404,15 +30420,14 @@ QWidget#ClientUIRoot {{
                             str(finished_row.get("production_session_id") or item_payload.get("production_session_id") or ""),
                             "FINISH_SHIFT",
                         )
-                if event_type == "FINISH_JOB" and isinstance(event_body, dict):
+                if event_type == "FINISH_JOB" and not discard_item and isinstance(event_body, dict):
                     finished_row = event_body.get("finished_job")
                     if isinstance(finished_row, dict):
                         self._remove_acknowledged_local_finished_job(finished_row)
-                        if not discard_item:
-                            self.server_closed_session_received.emit(
-                                str(finished_row.get("production_session_id") or item_payload.get("production_session_id") or ""),
-                                "FINISH_JOB",
-                            )
+                        self.server_closed_session_received.emit(
+                            str(finished_row.get("production_session_id") or item_payload.get("production_session_id") or ""),
+                            "FINISH_JOB",
+                        )
                 if event_type == "SESSION_SYNC" and isinstance(event_body, dict) and isinstance(event_body.get("session_snapshot"), dict):
                     self._server_recovery_snapshot_queued = False
             else:

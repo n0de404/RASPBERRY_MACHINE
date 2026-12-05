@@ -336,6 +336,14 @@ class ClientRuntimeStoreTests(unittest.TestCase):
         self.assertTrue(restarted_store.delete_outbox("retry-event"))
         self.assertEqual(restarted_store.load_outbox(), [])
 
+    def test_finished_job_group_rolls_back_if_any_job_cannot_be_saved(self) -> None:
+        def invalid_group():
+            yield {"job_code": "main", "finished_at_utc": "2026-12-04T00:00:00Z"}
+            raise ValueError("invalid linked job")
+
+        self.assertFalse(self.store.append_finished_records("FINISH_JOB", invalid_group()))
+        self.assertEqual(self.store.load_finished_records("FINISH_JOB"), [])
+
     def test_finished_job_and_shift_records_persist_and_deduplicate(self) -> None:
         job = {
             "production_session_id": "PS-FINISH",
