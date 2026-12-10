@@ -1,4 +1,4 @@
-﻿# server.py
+# server.py
 from __future__ import annotations
 import asyncio
 import base64
@@ -2249,6 +2249,7 @@ class MachineSession:
     external_average_weight_sent_at: Optional[str] = None
     external_average_weight_source: Optional[str] = None
     external_average_weight_sender: Optional[str] = None
+    external_average_weight_reset_at: Optional[str] = None
     pack_total: int = 0
     good_total: int = 0
     butal_total: int = 0
@@ -2502,6 +2503,7 @@ def _reset_active_session_for_new_job_segment(sess: MachineSession, preserve_ope
     sess.external_average_weight_sent_at = None
     sess.external_average_weight_source = None
     sess.external_average_weight_sender = None
+    sess.external_average_weight_reset_at = None
     sess.linkage_enabled = False
     sess.linkage_job_code = None
     sess.linkage_job_name = None
@@ -2876,6 +2878,7 @@ def _session_from_active_snapshot(raw: Dict[str, Any]) -> Optional[MachineSessio
         external_average_weight_sent_at=str(raw.get("external_average_weight_sent_at") or "").strip() or None,
         external_average_weight_source=str(raw.get("external_average_weight_source") or "").strip() or None,
         external_average_weight_sender=str(raw.get("external_average_weight_sender") or "").strip() or None,
+        external_average_weight_reset_at=raw.get("external_average_weight_reset_at"),
         pack_total=pack_total,
         good_total=good_total,
         butal_total=int(raw.get("butal_total", 0) or 0),
@@ -22456,7 +22459,7 @@ Finished-job history will remain saved. This action cannot be undone.`)) return;
         const runningProduct = firstValue(session.product_sku, session.product_name, "the running product");
         lists.qc.push({
           code, machine, job,
-          neededAt:String(session.job_started_at || ""),
+          neededAt:String(session.external_average_weight_reset_at || session.job_started_at || ""),
           message:`Weigh ${runningProduct}`,
           description:"Standard rate is used until QC sends the actual weight.",
           material:partNames.length ? partNames.join(", ") : "",
@@ -26776,6 +26779,43 @@ def _session_snapshot_is_stale(sess: MachineSession, snap: Dict[str, Any]) -> bo
     )
 
 
+def _apply_pdr_weight_reset(sess: MachineSession, snapshot: Dict[str, Any]) -> None:
+    reset = _parse_iso_utc(snapshot.get("external_average_weight_reset_at"))
+    previous = _parse_iso_utc(sess.external_average_weight_reset_at)
+    if reset is None or (previous is not None and reset <= previous):
+        return
+    sess.external_average_weight_reset_at = str(snapshot["external_average_weight_reset_at"])
+    received = _parse_iso_utc(sess.external_average_weight_received_at)
+    if received is not None and received > reset:
+        return
+    sess.external_average_weight_grams = None
+    sess.external_average_weight_unit = None
+    sess.external_average_weight_received_at = None
+    sess.external_average_weight_sent_at = None
+    sess.external_average_weight_source = None
+    sess.external_average_weight_sender = None
+
+
+def _apply_snapshot_average_weight(sess: MachineSession, snapshot: Dict[str, Any]) -> None:
+    _apply_pdr_weight_reset(sess, snapshot)
+    reset = _parse_iso_utc(sess.external_average_weight_reset_at)
+    if reset is not None:
+        incoming = _parse_iso_utc(snapshot.get("external_average_weight_received_at"))
+        current = _parse_iso_utc(sess.external_average_weight_received_at)
+        if incoming is None or incoming <= reset or (current is not None and incoming < current):
+            return
+    weight = snapshot.get("external_average_weight_grams")
+    if weight is not None:
+        try:
+            sess.external_average_weight_grams = float(weight)
+        except (TypeError, ValueError):
+            pass
+    for field in ("unit", "received_at", "sent_at", "source", "sender"):
+        key = f"external_average_weight_{field}"
+        if snapshot.get(key):
+            setattr(sess, key, str(snapshot[key]).strip() or None)
+
+
 def _apply_embedded_session_snapshot(sess: MachineSession, snap: Any, machine_code: str) -> bool:
     if not isinstance(snap, dict):
         return False
@@ -26785,6 +26825,8 @@ def _apply_embedded_session_snapshot(sess: MachineSession, snap: Any, machine_co
 
     if _session_snapshot_is_stale(sess, snap):
         return False
+
+    _apply_pdr_weight_reset(sess, snap)
 
     incoming_session_id = str(snap.get("production_session_id") or "").strip()
     if incoming_session_id and not str(sess.production_session_id or "").strip():
@@ -28901,16 +28943,8 @@ async def api_event(req: Request):
             sess.last_shift_butal_job_name = snap.get("last_shift_butal_job_name", sess.last_shift_butal_job_name)
             if isinstance(snap.get("last_shift_butal_by_job"), dict):
                 sess.last_shift_butal_by_job = dict(snap.get("last_shift_butal_by_job") or {})
-            incoming_weight = snap.get("external_average_weight_grams")
-            try:
-                sess.external_average_weight_grams = float(incoming_weight) if incoming_weight is not None else sess.external_average_weight_grams
-            except Exception:
-                pass
-            sess.external_average_weight_unit = str(snap.get("external_average_weight_unit") or sess.external_average_weight_unit or "").strip() or None
-            sess.external_average_weight_received_at = snap.get("external_average_weight_received_at") or sess.external_average_weight_received_at
-            sess.external_average_weight_sent_at = snap.get("external_average_weight_sent_at") or sess.external_average_weight_sent_at
-            sess.external_average_weight_source = str(snap.get("external_average_weight_source") or sess.external_average_weight_source or "").strip() or None
-            sess.external_average_weight_sender = str(snap.get("external_average_weight_sender") or sess.external_average_weight_sender or "").strip() or None
+            if not stale_snapshot_segment:
+                _apply_snapshot_average_weight(sess, snap)
     elif ev_type == "SUPERVISOR_ROTATION_CHECK":
         _apply_supervisor_rotation_check(sess, ev, data.get("event_created_at_utc"))
     elif ev_type == "SUPERVISOR_REVIEW":

@@ -230,6 +230,22 @@ class DashboardPerformanceSafetyTests(unittest.TestCase):
         self.assertIn("PACK scanned", rows[1]["message"])
         self.assertNotIn("raw_scan", rows[0])
 
+    def test_pdr_weight_reset_rejects_old_snapshot_and_keeps_a_new_weight(self):
+        server = dashboard_server
+        old_weight = {"external_average_weight_grams": 10, "external_average_weight_received_at": "2026-12-10T03:00:00+00:00"}
+        reset = {"external_average_weight_reset_at": "2026-12-10T03:10:00+00:00"}
+        fresh_weight = {"external_average_weight_grams": 12, "external_average_weight_received_at": "2026-12-10T03:11:00+00:00"}
+        session = server.MachineSession(client_id="RPI-TEST", machine_code="M00017", machine_name="IMM 317")
+        server._apply_snapshot_average_weight(session, old_weight)
+        server._apply_snapshot_average_weight(session, reset)
+        server._apply_snapshot_average_weight(session, old_weight)
+        self.assertIsNone(session.external_average_weight_grams)
+        self.assertIsNone(session.external_average_weight_received_at)
+        server._apply_snapshot_average_weight(session, fresh_weight)
+        server._apply_snapshot_average_weight(session, reset)
+        self.assertEqual(session.external_average_weight_grams, 12)
+        self.assertEqual(session.external_average_weight_reset_at, reset["external_average_weight_reset_at"])
+
     def test_dashboard_assets_are_separated_and_versioned(self):
         self.assertIn('/assets/dashboard.css?v=', dashboard_server.DASHBOARD_PAGE_HTML)
         self.assertIn('/assets/dashboard.js?v=', dashboard_server.DASHBOARD_PAGE_HTML)
