@@ -56,7 +56,7 @@ from mappings import (
     qr_mapping_config_from_text,
 )
 from runtime_store import ClientRuntimeStore
-from material_usage import reconciled_pack_history
+from material_usage import reconcile_linked_pack_totals, reconciled_pack_history
 from ui_theme import APP_STYLESHEET
 
 try:
@@ -12768,7 +12768,7 @@ QWidget#ClientUIRoot {{
             pack_count = int(s.pack_count or 0)
             good_total = int(s.good_total or 0)
             pack_history = list(s.product_pack_history_logs or [])
-            linkage_jobs = [dict(row) for row in s.linkage_jobs or [] if isinstance(row, dict)]
+            linkage_jobs = [dict(row) for row in self._checked_linkage_jobs(pack_history) if isinstance(row, dict)]
         return {
             "saved_at_utc": datetime.now(timezone.utc).isoformat(),
             "client_id": self._current_client_id(),
@@ -14363,6 +14363,7 @@ QWidget#ClientUIRoot {{
         s.linkage_job_payload = dict(snap.get("linkage_job_payload") or {})
         s.linkage_jobs = list(snap.get("linkage_jobs") or [])
         s.prepack_mode_enabled = bool(snap.get("prepack_mode_enabled"))
+        s.linkage_jobs = self._checked_linkage_jobs(s.product_pack_history_logs)
         s.prepack_active_job_code = snap.get("prepack_active_job_code")
         s.prepack_pack_qty = int(snap.get("prepack_pack_qty") or 0)
         s.operator_shift_logs = list(snap.get("operator_shift_logs") or [])
@@ -24216,6 +24217,16 @@ QWidget#ClientUIRoot {{
             "job_output_qty": job_output_qty,
         }
 
+    def _checked_linkage_jobs(self, pack_history, *, voided_pack=None):
+        s = self.state
+        if s.prepack_mode_enabled:
+            return s.linkage_jobs or []
+        return reconcile_linked_pack_totals(
+            s.linkage_jobs or [], pack_history,
+            lambda row: row.get("pack_key") or self._pack_history_key(row),
+            s.production_session_id, voided_pack=voided_pack,
+        )
+
     def _commit_pack_scan(
         self,
         record: Optional[Dict[str, Any]],
@@ -24235,6 +24246,8 @@ QWidget#ClientUIRoot {{
             s.pack_count += pack_increment
             s.good_total += good_increment
             self._apply_normal_linkage_pack_allocation(allocation)
+            if record is not None and s.linkage_jobs:
+                s.linkage_jobs = self._checked_linkage_jobs(s.product_pack_history_logs)
 
     def _apply_normal_linkage_pack_allocation(self, allocation: Optional[Dict[str, Any]], direction: int = 1) -> None:
         if not isinstance(allocation, dict) or not bool(allocation.get("special")):
@@ -24858,12 +24871,14 @@ QWidget#ClientUIRoot {{
                 s.product_pack_history_keys.discard(row_key)
                 self._used_pack_qr_keys.discard(row_key)
                 _delete_scanned_pack_qr_key(row_key)
-            allocation = row.get("linkage_output_allocation")
-            if isinstance(allocation, dict):
-                self._apply_normal_linkage_pack_allocation(allocation, direction=-1)
-            s.product_pack_history_logs.pop(row_index)
-            s.pack_count = max(0, int(s.pack_count or 0) - 1)
-            s.good_total = max(0, int(s.good_total or 0) - qty)
+            with self._pack_snapshot_lock:
+                allocation = row.get("linkage_output_allocation")
+                if isinstance(allocation, dict):
+                    self._apply_normal_linkage_pack_allocation(allocation, direction=-1)
+                s.product_pack_history_logs.pop(row_index)
+                s.pack_count = max(0, int(s.pack_count or 0) - 1)
+                s.good_total = max(0, int(s.good_total or 0) - qty)
+                s.linkage_jobs = self._checked_linkage_jobs(s.product_pack_history_logs, voided_pack=removed_row)
             self._sync_machine_counter_current()
             self._append_adjustment_log(
                 "PACK",

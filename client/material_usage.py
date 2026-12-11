@@ -4,17 +4,97 @@ from math import isclose, isfinite
 import re
 
 
-def _number(value):
+def _number(value, default=0.0):
     try:
         number = float(str(value).replace(",", ""))
     except (ValueError, TypeError):
-        return 0.0
-    return number if isfinite(number) else 0.0
+        return default
+    return number if isfinite(number) else default
 
 
 def _job_code(value):
     text = str(value or "").strip().casefold()
     return str(int(text)) if text.isdecimal() else text
+
+
+def reconcile_linked_pack_totals(
+    linked_jobs, pack_history, pack_key, session_id=None, *, voided_pack=None, previous_linked_jobs=()
+):
+    """Rebuild normal linked counters from a complete set of attributable PACKs."""
+    if not linked_jobs:
+        return linked_jobs
+    totals = {}
+    seen = set()
+    history = list(pack_history or [])
+    if voided_pack:
+        # A compact void removes the record from live history, even when it
+        # was the last scan. Its allocation still identifies the affected job.
+        history.append(dict(voided_pack, voided=True))
+    for row in history:
+        if not isinstance(row, dict):
+            continue
+        row_session = row.get("production_session_id")
+        if session_id and row_session and row_session != session_id:
+            continue
+        voided = bool(row.get("voided")) or row.get("status") in ("VOID", "VOIDED")
+        allocation = row.get("linkage_output_allocation")
+        if isinstance(allocation, dict) and allocation.get("special") is False:
+            continue
+        mode = allocation.get("mode") if isinstance(allocation, dict) else None
+        if mode not in ("PACKING_LINKAGE", "MULTI_OUTPUT"):
+            if not voided:
+                # Legacy rows can carry output without recording its owner.
+                return linked_jobs
+            continue
+        receiving_code = _job_code(allocation.get("packing_job_code" if mode == "PACKING_LINKAGE" else "routed_job_code"))
+        output = allocation.get("job_output_qty")
+        key = str(pack_key(row) or "").strip()
+        if not receiving_code or not isinstance(output, dict) or not key:
+            if not voided:
+                return linked_jobs
+            continue
+        parts = key.split("|")
+        if len(parts) == 3:
+            key = "|".join(_job_code(part) for part in parts)
+        if key in seen:
+            continue
+        seen.add(key)
+        output_by_job = {_job_code(code): _number(qty, None) for code, qty in output.items()}
+        if receiving_code not in output_by_job or any(qty is None for qty in output_by_job.values()):
+            if not voided:
+                return linked_jobs
+            continue
+        for job, qty in output_by_job.items():
+            count, pieces = totals.get(job, (0, 0))
+            if not voided:
+                count += int(job == receiving_code)
+                pieces += max(0, int(qty))
+            totals[job] = (count, pieces)
+
+    # A verified empty linked ledger can survive an old client's reconnect
+    # after the final void, when there are no remaining PACK rows to inspect.
+    verified_empty_jobs = {
+        _job_code(row.get("job_code")) for row in previous_linked_jobs
+        if isinstance(row, dict) and session_id and row.get("linked_pack_verified_session_id") == session_id
+        and (row.get("linkage_pack_count"), row.get("linkage_good_total")) == (0, 0)
+    }
+    updated = []
+    for row in linked_jobs:
+        if isinstance(row, dict) and not row.get("prepack_component"):
+            job = _job_code(row.get("job_code"))
+            amounts = totals.get(job)
+            if amounts is None and job in verified_empty_jobs:
+                amounts = (0, 0)
+            if amounts is not None:
+                count, pieces = amounts
+                if amounts != (row.get("linkage_pack_count"), row.get("linkage_good_total")) or (
+                    session_id and row.get("linked_pack_verified_session_id") != session_id
+                ):
+                    row = dict(row, linkage_pack_count=count, linkage_good_total=pieces)
+                    if session_id:
+                        row["linked_pack_verified_session_id"] = session_id
+        updated.append(row)
+    return updated
 
 
 def _identity(part):

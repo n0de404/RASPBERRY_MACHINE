@@ -509,6 +509,31 @@ class ClientOperatorWorkflowTests(unittest.TestCase):
         self.assertIn("pack-222", ui.state.product_pack_history_keys)
         ui._apply_normal_linkage_pack_allocation.assert_called_once()
 
+    def test_local_pack_reconciles_linked_multi_output_from_scan_records(self):
+        ui = self._client()
+        ui._pack_snapshot_lock = threading.Lock()
+        ui.state.job_code = "100"
+        ui.state.production_session_id = "SESSION-100"
+        ui.state.linkage_jobs = [
+            {"job_code": "200", "linkage_pack_count": 5, "linkage_good_total": 60},
+            {"job_code": "300", "linkage_pack_count": 0, "linkage_good_total": 0},
+        ]
+        allocation = {
+            "special": True, "mode": "MULTI_OUTPUT", "routed_job_code": "200",
+            "job_output_qty": {"100": 0, "200": 12, "300": 0},
+        }
+        first = {"pack_key": "402|1|200", "linkage_output_allocation": allocation}
+        second = dict(first, pack_key="402|2|200")
+        ui.state.product_pack_history_logs = [first, dict(first, pack_key="0000402|0001|000200")]
+
+        ui._commit_pack_scan(second, second["pack_key"], 0, 0, allocation)
+
+        receiving, other = ui.state.linkage_jobs
+        self.assertEqual((receiving["linkage_pack_count"], receiving["linkage_good_total"]), (2, 24))
+        self.assertEqual((other["linkage_pack_count"], other["linkage_good_total"]), (0, 0))
+        self.assertEqual((ui.state.pack_count, ui.state.good_total), (0, 0))
+
+
     def test_offline_related_linked_pack_credits_both_jobs(self):
         ui = self._client()
         ui.state.job_code = "100"

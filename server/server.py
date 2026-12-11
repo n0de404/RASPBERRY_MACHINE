@@ -52,7 +52,7 @@ from mappings import (  # noqa: E402
     DEFAULT_QR_MAPPING_CONFIG,
     validate_qr_mapping_config,
 )
-from material_usage import reconciled_pack_history  # noqa: E402
+from material_usage import reconcile_linked_pack_totals, reconciled_pack_history  # noqa: E402
 
 @asynccontextmanager
 async def _app_lifespan(app: FastAPI):
@@ -2810,6 +2810,16 @@ def _dedupe_pack_history_rows(
     }
 
 
+def _reconcile_session_linkage_packs(
+    sess: MachineSession, *, voided_pack: Optional[Dict[str, Any]] = None, previous_linked_jobs=()
+) -> None:
+    sess.linkage_jobs = reconcile_linked_pack_totals(
+        sess.linkage_jobs, sess.product_pack_history_logs,
+        lambda row: _pack_history_record_key(row, sess.production_session_id),
+        sess.production_session_id, voided_pack=voided_pack, previous_linked_jobs=previous_linked_jobs,
+    )
+
+
 def _session_from_active_snapshot(raw: Dict[str, Any]) -> Optional[MachineSession]:
     if not isinstance(raw, dict):
         return None
@@ -2964,7 +2974,10 @@ def _session_from_active_snapshot(raw: Dict[str, Any]) -> Optional[MachineSessio
         linkage_job_code=raw.get("linkage_job_code"),
         linkage_job_name=raw.get("linkage_job_name"),
         linkage_job_payload=dict(raw.get("linkage_job_payload") or {}),
-        linkage_jobs=list(raw.get("linkage_jobs") or []),
+        linkage_jobs=reconcile_linked_pack_totals(
+            list(raw.get("linkage_jobs") or []), clean_pack_logs,
+            lambda row: _pack_history_record_key(row, production_session_id), production_session_id,
+        ),
         mixing_open_jobs=[
             dict(row) for row in (raw.get("mixing_open_jobs") or [])
             if isinstance(row, dict)
@@ -26878,8 +26891,10 @@ def _apply_embedded_session_snapshot(sess: MachineSession, snap: Any, machine_co
             dict(row) for row in snap.get("change_supervisor_owners") or []
             if isinstance(row, dict)
         ]
+    previous_linked_jobs = sess.linkage_jobs
     if isinstance(snap.get("linkage_jobs"), list):
         sess.linkage_jobs = [dict(row) for row in snap.get("linkage_jobs") or [] if isinstance(row, dict)]
+    _reconcile_session_linkage_packs(sess, previous_linked_jobs=previous_linked_jobs)
     if isinstance(snap.get("mixing_open_jobs"), list):
         sess.mixing_open_jobs = [
             dict(row) for row in snap.get("mixing_open_jobs") or []
@@ -27231,6 +27246,7 @@ def _apply_pack_void_event(sess: MachineSession, event: Dict[str, Any]) -> bool:
     """Apply one compact PACK void without requiring a full session snapshot."""
     ev = event if isinstance(event, dict) else {}
     record = ev.get("void_record") if isinstance(ev.get("void_record"), dict) else {}
+    voided_pack = record
     wanted_key = str(record.get("pack_key") or "").strip()
     wanted_raw = str(record.get("raw_scan") or "").strip()
     wanted_index = str(record.get("index") or "").strip()
@@ -27247,7 +27263,7 @@ def _apply_pack_void_event(sess: MachineSession, event: Dict[str, Any]) -> bool:
                 and str(row.get("lot_number") or "").strip() == wanted_lot
             )
         if same:
-            rows.pop(idx)
+            voided_pack = rows.pop(idx)
             break
     sess.product_pack_history_logs = rows
     if "post_pack_total" in ev:
@@ -27261,6 +27277,7 @@ def _apply_pack_void_event(sess: MachineSession, event: Dict[str, Any]) -> bool:
         sess.good_total = max(0, int(sess.good_total or 0) - qty)
     if isinstance(ev.get("post_linkage_jobs"), list):
         sess.linkage_jobs = [dict(row) for row in ev.get("post_linkage_jobs") or [] if isinstance(row, dict)]
+    _reconcile_session_linkage_packs(sess, voided_pack=voided_pack)
     return True
 
 
@@ -27596,6 +27613,8 @@ def _append_pack_counter_event_record(
         return
     source = event.get("pack_record") if isinstance(event.get("pack_record"), dict) else event.get("pack_scan")
     row = dict(source) if isinstance(source, dict) else {}
+    if not isinstance(row.get("linkage_output_allocation"), dict) and isinstance(event.get("linkage_output_allocation"), dict):
+        row["linkage_output_allocation"] = dict(event["linkage_output_allocation"])
     row["pack_key"] = pack_key
     row.setdefault("production_session_id", sess.production_session_id)
     row.setdefault("scanned_at", str(event_created_at_utc or utc_now().isoformat()))
@@ -28879,8 +28898,10 @@ async def api_event(req: Request):
                 sess.job_payload = dict(snap.get("job_payload") or {})
             _fill_session_product_identity(sess)
             sess.linkage_enabled = bool(snap.get("linkage_enabled", sess.linkage_enabled))
+            previous_linked_jobs = sess.linkage_jobs
             if isinstance(snap.get("linkage_jobs"), list):
                 sess.linkage_jobs = list(snap.get("linkage_jobs") or [])
+            _reconcile_session_linkage_packs(sess, previous_linked_jobs=previous_linked_jobs)
             if isinstance(snap.get("mixing_open_jobs"), list):
                 sess.mixing_open_jobs = [
                     dict(row) for row in snap.get("mixing_open_jobs") or []
@@ -29016,6 +29037,7 @@ async def api_event(req: Request):
     if ev_type in PACK_COUNTER_EVENT_TYPES:
         _apply_linkage_pack_allocation(sess, ev)
         _append_pack_counter_event_record(sess, ev, data.get("event_created_at_utc"))
+        _reconcile_session_linkage_packs(sess)
 
     if ev_type not in ("SESSION_SYNC", "HEARTBEAT", "FINISH_JOB", "FINISH_SHIFT"):
         if _apply_embedded_session_snapshot(sess, ev.get("session_snapshot"), machine_code):
