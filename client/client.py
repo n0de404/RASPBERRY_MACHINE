@@ -1829,6 +1829,7 @@ class ClientState:
     external_average_weight_source: Optional[str] = None
     external_average_weight_sender: Optional[str] = None
     external_average_weight_needs_refresh: bool = False
+    external_average_weight_reset_at: Optional[str] = None
 
     def __post_init__(self):
         if self.reject_breakdown is None:
@@ -12375,6 +12376,7 @@ QWidget#ClientUIRoot {{
             "external_average_weight_source": s.external_average_weight_source,
             "external_average_weight_sender": s.external_average_weight_sender,
             "external_average_weight_needs_refresh": bool(s.external_average_weight_needs_refresh),
+            "external_average_weight_reset_at": s.external_average_weight_reset_at,
             "maintenance_name": s.maintenance_name,
             "supervisor_name": s.supervisor_name,
             "break_sessions": [
@@ -12977,6 +12979,7 @@ QWidget#ClientUIRoot {{
             "external_average_weight_source": s.external_average_weight_source,
             "external_average_weight_sender": s.external_average_weight_sender,
             "external_average_weight_needs_refresh": bool(s.external_average_weight_needs_refresh),
+            "external_average_weight_reset_at": s.external_average_weight_reset_at,
         }
 
     def _save_active_session_snapshot(self, force: bool = False):
@@ -14397,6 +14400,7 @@ QWidget#ClientUIRoot {{
         s.external_average_weight_source = snap.get("external_average_weight_source")
         s.external_average_weight_sender = snap.get("external_average_weight_sender")
         s.external_average_weight_needs_refresh = bool(snap.get("external_average_weight_needs_refresh", False))
+        s.external_average_weight_reset_at = snap.get("external_average_weight_reset_at")
         for key in ("pack", "raw", "action"):
             setattr(self, f"_history_init_{key}", False)
             setattr(self, f"_history_last_{key}", "")
@@ -16683,6 +16687,7 @@ QWidget#ClientUIRoot {{
         s.external_average_weight_source = None
         s.external_average_weight_sender = None
         s.external_average_weight_needs_refresh = False
+        s.external_average_weight_reset_at = None
 
     def _job_part_is_active(self, part: Any) -> bool:
         """Treat an explicitly zero-approved part as an unused/replaced part."""
@@ -18009,6 +18014,7 @@ QWidget#ClientUIRoot {{
             "external_average_weight_sent_at": payload.get("external_average_weight_sent_at"),
             "external_average_weight_source": payload.get("external_average_weight_source"),
             "external_average_weight_sender": payload.get("external_average_weight_sender"),
+            "external_average_weight_reset_at": payload.get("external_average_weight_reset_at"),
             "saved_at_utc": datetime.now(timezone.utc).isoformat(),
         }
         rows = [
@@ -18018,7 +18024,7 @@ QWidget#ClientUIRoot {{
         # An empty balance supersedes and removes any older carryover for this
         # machine/job instead of letting stale stock return in a later shift.
         has_weight = self._parse_number(record.get("external_average_weight_grams")) > 0
-        if part_rows or butal or has_weight:
+        if part_rows or butal or has_weight or record["external_average_weight_reset_at"]:
             rows.append(record)
         return _save_shift_carryover_json(rows)
 
@@ -18081,7 +18087,9 @@ QWidget#ClientUIRoot {{
         # arrives. Keeping the previous timestamps lets server polling reject
         # the unchanged pre-finish-shift value.
         carried_weight_grams = self._parse_number(latest.get("external_average_weight_grams"))
-        if carried_weight_grams <= 0:
+        if latest.get("external_average_weight_reset_at"):
+            s.external_average_weight_reset_at = latest["external_average_weight_reset_at"]
+        elif carried_weight_grams <= 0:
             for pack_row in reversed(latest.get("product_pack_history_logs") or []):
                 if not isinstance(pack_row, dict):
                     continue
@@ -18646,6 +18654,11 @@ QWidget#ClientUIRoot {{
     def _apply_server_average_weight(self, machine_code: str, average_grams: float, unit: str, received_at: str, sent_at: str, source: str, sender: str):
         if str(self.state.machine_code or "").strip() != str(machine_code or "").strip():
             return
+        reset_at = self._parse_utc_iso_datetime(self.state.external_average_weight_reset_at)
+        if reset_at is not None:
+            incoming_received = self._parse_utc_iso_datetime(received_at)
+            if incoming_received is None or incoming_received <= reset_at:
+                return
         if self.state.external_average_weight_needs_refresh:
             previous_received = self._parse_utc_iso_datetime(
                 self.state.external_average_weight_received_at
@@ -26775,6 +26788,10 @@ QWidget#ClientUIRoot {{
                     self.status.setText("PDR validation: scan valid reason QR (01-15).")
                 return
             stopped_repair_duration = self._stopped_pdr_repair_duration()
+            resets_weight = bool(s.job_code and code in {"01", "02", "04"})
+            if resets_weight:
+                self._clear_external_average_weight()
+                s.external_average_weight_reset_at = datetime.now(timezone.utc).isoformat()
             if stopped_repair_duration is not None:
                 duration = stopped_repair_duration
                 s.maintenance_downtime_seconds = duration
@@ -26845,6 +26862,8 @@ QWidget#ClientUIRoot {{
                 self.status.setText(f"Next PDR reason started: {code} - {reason}. Downtime timer continues.")
                 self._refresh_ui()
                 self._save_active_session_snapshot()
+                if resets_weight:
+                    self.sync_session_snapshot_to_server("SESSION SNAPSHOT SYNC (PDR WEIGHT RESET)")
                 return
             if s.downtime_wait_started_at:
                 s.downtime_wait_last_seconds = max(0, int(time.time() - s.downtime_wait_started_at))
@@ -26863,6 +26882,8 @@ QWidget#ClientUIRoot {{
             self.status.setText(f"PDR reason validated: {code} - {reason}. Scan Maintenance or Line Technician QR when done.")
             self._refresh_ui()
             self._save_active_session_snapshot()
+            if resets_weight:
+                self.sync_session_snapshot_to_server("SESSION SNAPSHOT SYNC (PDR WEIGHT RESET)")
             return
 
         # Downtime running step: the second Maintenance scan stops the repair
